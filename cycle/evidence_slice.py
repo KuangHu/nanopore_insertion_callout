@@ -1,35 +1,55 @@
 """Evidence slice: the reads of one sample that the calls and records depend on.
 
-Production reads and BAMs are deleted after a batch, so each sample keeps a slice
-from which every step after Sniffles can be rerun:
+Production reads and BAMs are deleted after a batch, so each sample keeps one CRAM from
+which every step after Sniffles can be rerun (``samtools fastq`` gives back the reads):
 
-  <sample>.evidence.fastq.gz   reads, as in the downloaded FASTQ (same order, all
-                               records of a name), that
-                               - align within FLANK bp of an insertion or breakend call
-                                 (Sniffles INS/DUP/BND, both breakend ends, and the
-                                 table's split-read calls), or
-                               - map to an element: to the circle baits ([element][element])
-                                 or to the partial-circle element references. These reads
-                                 can sit on resident copies anywhere in the genome, far
-                                 from any call, and the circle and partial-circle steps
-                                 count them.
-  <sample>.evidence.genome.bam the genome alignments inside the call windows (+ .bai)
-  <sample>.evidence.json       window list and read and byte counts
+  reads kept, always:  junction reads of the circle step (``*_circle_reads.tsv``: tail-head,
+                       genome-head, tail-genome), multi-pass reads, partial-circle reads, and
+                       the supporting reads of every call (Sniffles RNAMES, split-read calls)
+  reads kept, capped:  reads aligned within FLANK bp of an INS, DUP or BND call (both
+                       breakend ends), and other reads mapped to an element (circle baits,
+                       partial-circle references; they can sit on resident copies far from
+                       any call): at most ``cap`` per window and per element, picked by a hash
+                       of the read name (all of them when ``cap`` is None)
+
+  <sample>.evidence.cram       genome alignments of the kept reads (primary, supplementary),
+                               plus unmapped records for kept reads with no genome alignment
+                               (reads unmapped in the genome, extra CLR subreads), with the
+                               used reference embedded; nanopore qualities optionally in
+                               QUAL_BINS
+  <sample>.sniffles.vcf.gz     the full Sniffles VCF (all SV types)
+  <sample>.evidence.json       counts, read statistics, minimap2 preset, CRAM checksum
+  provenance_evidence_slice.json
+
+The CRAM is checked before the slice counts as written: ``samtools fastq`` must give back
+exactly the kept FASTQ records (names, bases and qualities, as a multiset), and its md5 is
+recorded. Any failure raises, so the caller marks the sample failed.
 """
 
 from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import json
+import math
 import re
+import shutil
 import subprocess
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pysam
 
+from .provenance import write_provenance
+
 FLANK = 5000
 MATE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
+# Nanopore quality bins: (upper bound of the bin, value written), Phred
+QUAL_BINS = [(5, 3), (10, 8), (15, 13), (20, 18), (25, 23), (30, 28), (40, 35), (93, 45)]
+BIN_TABLE = str.maketrans({chr(33 + q): chr(33 + next(v for hi, v in QUAL_BINS if q <= hi)) for q in range(94)})
+PROFILE_READS = 20000  # reads the quality profile is taken from
+csv.field_size_limit(2 ** 31 - 1)
 
 
 def call_windows(vcf: Path, table: Path | None, flank: int = FLANK) -> dict[str, list[tuple[int, int]]]:
@@ -65,69 +85,181 @@ def call_windows(vcf: Path, table: Path | None, flank: int = FLANK) -> dict[str,
     return windows
 
 
-def make_slice(sample_id: str, fastq: Path, genome_bam: Path, vcf: Path, table: Path | None,
-               element_bams: list[Path], out_dir: Path) -> dict:
-    """Write the evidence slice of one sample into ``out_dir``; returns the counts."""
+def _rank(name: str) -> str:
+    return hashlib.md5(name.encode()).hexdigest()
+
+
+def _capped(groups: dict, cap: int | None, always: set[str]) -> set[str]:
+    """Names to keep from each group: all of them, or the ``cap`` with the lowest name hash
+    among those not kept anyway."""
+    kept = set()
+    for names in groups.values():
+        rest = sorted(set(names) - always, key=_rank)
+        kept.update(rest if cap is None else rest[:cap])
+    return kept
+
+
+def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None, partial_dir: Path | None) -> set[str]:
+    """Every read the circle, partial-circle and calling steps name as evidence."""
+    names: set[str] = set()
+    if table and Path(table).exists():
+        with open(table) as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                names.update(n for n in (row.get("Rnames") or "").split(",") if n)
+    if circle_dir:
+        reads = Path(circle_dir) / f"{sample_id}_circle_reads.tsv"
+        summary = Path(circle_dir) / f"{sample_id}_circle_summary.tsv"
+        if reads.exists():
+            with open(reads) as handle:
+                names.update(row["read_id"] for row in csv.DictReader(handle, delimiter="\t"))
+        if summary.exists():
+            with open(summary) as handle:
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    for key in ("tail_head_read_ids", "multipass_read_ids", "support_read_ids"):
+                        names.update(n for n in (row.get(key) or "").split(",") if n)
+    if partial_dir:
+        reads = Path(partial_dir) / f"{sample_id}_partial_circle_reads.tsv"
+        if reads.exists():
+            with open(reads) as handle:
+                names.update(row["read_name"] for row in csv.DictReader(handle, delimiter="\t"))
+    return names
+
+
+def _digest(records) -> str:
+    """Order-free checksum of (name, bases, qualities) records."""
+    total = Counter(hashlib.md5(f"{n}\t{s}\t{q}".encode()).hexdigest() for n, s, q in records)
+    return hashlib.md5("".join(f"{k}{v}" for k, v in sorted(total.items())).encode()).hexdigest()
+
+
+def _n50(lengths: list[int]) -> int:
+    half, acc = sum(lengths) / 2, 0
+    for length in sorted(lengths, reverse=True):
+        acc += length
+        if acc >= half:
+            return length
+    return 0
+
+
+def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, vcf: Path, table: Path | None,
+               circle_dir: Path | None, partial_dir: Path | None, out_dir: Path, cap: int | None = None,
+               bin_qualities: bool = False) -> dict:
+    """Write and check the evidence slice of one sample in ``out_dir``; returns its summary."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     windows = call_windows(vcf, table)
+    always = junction_reads(sample_id, table, circle_dir, partial_dir)
 
-    window_reads: set[str] = set()
-    bed = out_dir / f".{sample_id}.windows.bed"
-    bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, spans in windows.items() for s, e in spans))
+    # Reads per call window, and the preset the genome alignment used
+    by_window = defaultdict(list)
     with pysam.AlignmentFile(str(genome_bam)) as bam:
+        header = bam.header.to_dict()
         lengths = dict(zip(bam.references, bam.lengths))
         for contig, spans in windows.items():
-            if contig not in lengths:
-                continue
             for start, end in spans:
-                for read in bam.fetch(contig, start, min(end, lengths[contig])):
-                    window_reads.add(read.query_name)
-    genome_slice = out_dir / f"{sample_id}.evidence.genome.bam"
-    pending = genome_slice.with_name(f".{genome_slice.name}.pending")
-    # samtools refuses an empty region list: a sample without calls keeps the header only
-    regions = ["-M", "-L", str(bed)] if windows else ["-H"]
-    subprocess.run(["samtools", "view", "-b", *regions, "-o", str(pending), str(genome_bam)], check=True)
-    pending.replace(genome_slice)
-    subprocess.run(["samtools", "index", str(genome_slice)], check=True)
-    bed.unlink()
+                if contig in lengths:
+                    for read in bam.fetch(contig, start, min(end, lengths[contig])):
+                        by_window[(contig, start)].append(read.query_name)
+    commands = [pg.get("CL", "") for pg in header.get("PG", []) if pg.get("PN") == "minimap2"]
+    preset = next((m.group(1) for cl in commands for m in [re.search(r"-x (\S+)", cl)] if m), "")
 
-    element_reads: set[str] = set()
-    for path in element_bams:
-        with pysam.AlignmentFile(str(path), check_sq=False) as bam:
-            for read in bam.fetch(until_eof=True):
-                if not read.is_unmapped:
-                    element_reads.add(read.query_name)
+    # Other reads per element, from the circle and partial-circle alignments
+    by_element = defaultdict(list)
+    for path in ([Path(circle_dir) / f"{sample_id}.circle.sorted.bam"] if circle_dir else []) + \
+                ([Path(partial_dir) / f"{sample_id}.partial.nsorted.bam"] if partial_dir else []):
+        if path.exists():
+            with pysam.AlignmentFile(str(path), check_sq=False) as bam:
+                for read in bam.fetch(until_eof=True):
+                    if not read.is_unmapped:
+                        by_element[read.reference_name].append(read.query_name)
+    window_kept = _capped(by_window, cap, always)
+    element_kept = _capped(by_element, cap, always)
+    keep = always | window_kept | element_kept
 
-    keep = window_reads | element_reads
-    reads = out_dir / f"{sample_id}.evidence.fastq.gz"
-    pending = reads.with_name(f".{reads.name}.pending")
-    n_in = n_out = 0
+    # FASTQ pass: the kept records, and read statistics of the whole run
+    binned = bin_qualities and "map-ont" in preset
+    kept_records, read_lengths, mean_q = [], [], Counter()
     opener = gzip.open if str(fastq).endswith(".gz") else open
-    with opener(fastq, "rt") as source, gzip.open(pending, "wt", compresslevel=6) as sink:
+    with opener(fastq, "rt") as source:
         while True:
-            record = [source.readline() for _ in range(4)]
-            if not record[0]:
+            head = source.readline()
+            if not head:
                 break
-            n_in += 1
-            if record[0][1:].split(None, 1)[0] in keep:
-                sink.writelines(record)
-                n_out += 1
-    pending.replace(reads)
+            seq, _, qual = source.readline().rstrip("\n"), source.readline(), source.readline().rstrip("\n")
+            read_lengths.append(len(seq))
+            if qual and len(read_lengths) <= PROFILE_READS:
+                error = sum(10 ** (-(ord(c) - 33) / 10) for c in qual) / len(qual)
+                mean_q[min(60, int(-10 * math.log10(max(error, 1e-6))))] += 1
+            name = head[1:].split(None, 1)[0]
+            if name in keep:
+                kept_records.append((name, seq, qual.translate(BIN_TABLE) if binned else qual))
 
+    # Genome records of the kept reads; kept FASTQ records without a primary genome record
+    # (unmapped there, or another subread of the same ZMW) become unmapped records
+    pending_bam = out_dir / f".{sample_id}.slice.unsorted.bam"
+    primary: dict[str, list[int]] = defaultdict(list)
+    with pysam.AlignmentFile(str(genome_bam)) as bam, pysam.AlignmentFile(str(pending_bam), "wb", template=bam) as sink:
+        for read in bam.fetch(until_eof=True):
+            if read.query_name not in keep or read.is_secondary:
+                continue
+            if binned and read.query_qualities is not None:
+                read.query_qualities = pysam.qualitystring_to_array(
+                    pysam.array_to_qualitystring(read.query_qualities).translate(BIN_TABLE))
+            if not read.is_supplementary:
+                primary[read.query_name].append(read.query_length)
+            sink.write(read)
+        for name, seq, qual in kept_records:
+            if len(seq) in primary.get(name, []):
+                primary[name].remove(len(seq))
+                continue
+            record = pysam.AlignedSegment(sink.header)
+            record.query_name, record.query_sequence, record.flag = name, seq, 4
+            record.query_qualities = pysam.qualitystring_to_array(qual) if qual else None
+            sink.write(record)
+    cram = out_dir / f"{sample_id}.evidence.cram"
+    tmp_cram = out_dir / f".{sample_id}.evidence.cram.pending"
+    subprocess.run(f"samtools sort -@ 2 -o - {pending_bam} | samtools view -C -T {reference} "
+                   f"--output-fmt-option embed_ref=1 -o {tmp_cram} -", shell=True, check=True)
+    pending_bam.unlink()
+
+    # Check: samtools fastq gives back exactly the kept records
+    out = subprocess.run(["samtools", "fastq", str(tmp_cram)], capture_output=True, text=True, check=True).stdout
+    lines = out.split("\n")
+    restored = [(lines[i][1:].split()[0], lines[i + 1], lines[i + 3]) for i in range(0, len(lines) - 3, 4)]
+    if len(restored) != len(kept_records) or _digest(restored) != _digest(kept_records):
+        raise RuntimeError(f"{sample_id}: CRAM gives back {len(restored)} reads, expected {len(kept_records)} "
+                           "or different bases or qualities")
+    tmp_cram.replace(cram)
+    subprocess.run(["samtools", "index", str(cram)], check=True)
+    md5 = hashlib.md5(cram.read_bytes()).hexdigest()
+
+    vcf_out = out_dir / f"{sample_id}.sniffles.vcf.gz"
+    with open(vcf, "rb") as source, gzip.open(vcf_out, "wb") as sink:
+        shutil.copyfileobj(source, sink)
+    write_provenance([out_dir], "evidence_slice", {"sample_id": sample_id, "cap": cap, "bin_qualities": bin_qualities,
+                                                   "flank": FLANK, "reference": str(reference)})
+    genome_length = sum(lengths.values())
     info = {
         "sample_id": sample_id,
-        "flank": FLANK,
+        "cap": cap,
+        "qualities_binned": binned,
+        "preset": preset,
         "n_windows": sum(len(s) for s in windows.values()),
-        "window_bp": sum(e - s for spans in windows.values() for s, e in spans),
-        "n_window_reads": len(window_reads),
-        "n_element_reads": len(element_reads),
-        "n_element_reads_outside_windows": len(element_reads - window_reads),
-        "n_fastq_records_in": n_in,
-        "n_fastq_records_kept": n_out,
-        "fastq_bytes_in": Path(fastq).stat().st_size,
-        "slice_fastq_bytes": reads.stat().st_size,
-        "slice_genome_bam_bytes": genome_slice.stat().st_size,
+        "n_junction_reads": len(always),
+        "n_window_reads": len({n for names in by_window.values() for n in names}),
+        "n_window_reads_kept": len(window_kept),
+        "n_element_reads": len({n for names in by_element.values() for n in names}),
+        "n_element_reads_kept": len(element_kept),
+        "n_records_kept": len(kept_records),
+        "n_reads": len(read_lengths),
+        "bases": sum(read_lengths),
+        "read_n50": _n50(read_lengths),
+        "depth": round(sum(read_lengths) / genome_length, 1) if genome_length else None,
+        "read_mean_q_histogram_first_reads": dict(sorted(mean_q.items())),
+        "fastq_bytes": Path(fastq).stat().st_size,
+        "cram_bytes": cram.stat().st_size,
+        "cram_md5": md5,
+        "vcf_gz_bytes": vcf_out.stat().st_size,
     }
     (out_dir / f"{sample_id}.evidence.json").write_text(json.dumps(info, indent=2))
     return info
+

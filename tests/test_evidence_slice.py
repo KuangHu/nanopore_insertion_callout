@@ -1,7 +1,11 @@
-"""Evidence slices: reads near calls and reads on elements, nothing else."""
+"""Evidence slices: junction reads always, other reads capped, one checked CRAM; deletion guarded."""
 
+import csv
 import gzip
-import json
+import hashlib
+import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +14,9 @@ import pysam
 
 from cycle.evidence_slice import call_windows, make_slice
 
+ROOT = Path(__file__).resolve().parents[1]
+RNG = random.Random(3)
+REF = "".join(RNG.choice("ACGT") for _ in range(100000))
 VCF = """##fileformat=VCFv4.2
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
 chr1\t10000\ti1\tN\t<INS>\t60\tPASS\tSVTYPE=INS;SVLEN=1500
@@ -17,19 +24,67 @@ chr1\t13000\ti2\tN\t<INS>\t60\tPASS\tSVTYPE=INS;SVLEN=900
 chr1\t40000\tb1\tN\tN]chr1:70000]\t60\tPASS\tSVTYPE=BND
 chr1\t50000\td1\tN\t<DEL>\t60\tPASS\tSVTYPE=DEL;END=51000
 """
+# name, genome position (None: unmapped in the genome), length
+GENOME_READS = [("w1", 9000, 100), ("w2", 9100, 100), ("w3", 9200, 100), ("w4", 9300, 100), ("z", 12000, 100),
+                ("j1", 70000, 100), ("far", 90000, 100), ("u", None, 100)]
 
 
-def write_bam(path, reads, header):
-    with pysam.AlignmentFile(str(path), "wb", header=header) as bam:
-        for name, contig, start in reads:
-            read = pysam.AlignedSegment()
-            read.query_name, read.query_sequence = name, "A" * 100
-            read.reference_id = 0 if contig is not None else -1
-            read.reference_start = start if contig is not None else -1
-            read.flag = 0 if contig is not None else 4
-            read.mapping_quality = 60
-            read.cigartuples = [(0, 100)] if contig is not None else None
-            bam.write(read)
+def quality(n, seed):
+    rng = random.Random(seed)
+    return "".join(chr(33 + rng.randint(2, 40)) for _ in range(n))
+
+
+class SliceFixture:
+    def __init__(self, tmp: Path, preset="map-ont", vcf=VCF):
+        self.tmp = tmp
+        (tmp / "ref.fa").write_text(f">chr1\n{REF}\n")
+        pysam.faidx(str(tmp / "ref.fa"))
+        (tmp / "s.vcf").write_text(vcf)
+        header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(REF)}],
+                  "PG": [{"ID": "minimap2", "PN": "minimap2", "CL": f"minimap2 -a -x {preset} ref.fa r.fq"}]}
+        self.fastq = []
+        with pysam.AlignmentFile(str(tmp / "g.bam"), "wb", header=header) as bam:
+            for i, (name, pos, n) in enumerate(GENOME_READS):
+                seq = REF[pos:pos + n] if pos is not None else REF[500:500 + n]
+                qual = quality(n, i)
+                read = pysam.AlignedSegment()
+                read.query_name, read.query_sequence = name, seq
+                read.query_qualities = pysam.qualitystring_to_array(qual)
+                if pos is None:
+                    read.flag, read.reference_id, read.reference_start = 4, -1, -1
+                else:
+                    read.flag, read.reference_id, read.reference_start = 0, 0, pos
+                    read.mapping_quality, read.cigartuples = 60, [(0, n)]
+                bam.write(read)
+                self.fastq.append((name, seq, qual))
+        pysam.index(str(tmp / "g.bam"))
+        # another subread of ZMW "z", not in the genome BAM; element-only reads e0..e2
+        self.fastq.insert(5, ("z", REF[20000:20060], quality(60, 99)))
+        for k in range(3):
+            self.fastq.append((f"e{k}", REF[30000 + k * 100:30080 + k * 100], quality(80, 50 + k)))
+        with gzip.open(tmp / "r.fastq.gz", "wt") as handle:
+            handle.write("".join(f"@{n} c\n{s}\n+\n{q}\n" for n, s, q in self.fastq))
+        circle = tmp / "circle" / "S"
+        circle.mkdir(parents=True)
+        with open(circle / "S_circle_reads.tsv", "w") as handle:
+            handle.write("read_id\tsample_id\tjunction_type\nj1\tS\ttail_head\n")
+        bait = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "u1__th__j1000", "LN": 2000}]}
+        with pysam.AlignmentFile(str(circle / "S.circle.sorted.bam"), "wb", header=bait) as bam:
+            for k in range(3):
+                read = pysam.AlignedSegment()
+                read.query_name, read.query_sequence, read.flag = f"e{k}", "A" * 80, 0
+                read.reference_id, read.reference_start, read.cigartuples = 0, 10, [(0, 80)]
+                bam.write(read)
+
+    def run(self, cap=None, bin_qualities=False, out="out"):
+        t = self.tmp
+        return make_slice("S", t / "r.fastq.gz", t / "g.bam", t / "ref.fa", t / "s.vcf", None, t / "circle" / "S", None,
+                          t / out, cap, bin_qualities)
+
+    def restored(self, out="out"):
+        text = subprocess.run(["samtools", "fastq", str(self.tmp / out / "S.evidence.cram")], capture_output=True,
+                              text=True, check=True).stdout.split("\n")
+        return sorted((text[i][1:].split()[0], text[i + 1], text[i + 3]) for i in range(0, len(text) - 3, 4))
 
 
 class TestEvidenceSlice(unittest.TestCase):
@@ -40,42 +95,74 @@ class TestEvidenceSlice(unittest.TestCase):
             windows = call_windows(vcf, None)
         self.assertEqual(windows["chr1"], [(5000, 18000), (35000, 45000), (65000, 75000)])
 
-    def test_slice_keeps_window_and_element_reads_in_file_order(self):
+    def test_uncapped_slice_gives_back_every_kept_read_exactly(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            (tmp / "s.vcf").write_text(VCF)
-            genome = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 100000}]}
-            write_bam(tmp / "g.bam", [("near", "chr1", 9000), ("del", "chr1", 50500), ("mate", "chr1", 69000),
-                                      ("far", "chr1", 90000)], genome)
-            pysam.index(str(tmp / "g.bam"))
-            write_bam(tmp / "c.bam", [("circle", "bait", 10), ("unmapped", None, None)],
-                      {"HD": {"VN": "1.6"}, "SQ": [{"SN": "bait", "LN": 3000}]})
-            names = ["far", "circle", "near", "near", "unmapped", "mate", "del"]  # "near": two subreads
-            with gzip.open(tmp / "r.fastq.gz", "wt") as handle:
-                handle.write("".join(f"@{n} x\nACGT\n+\n!!!!\n" for n in names))
-            info = make_slice("S", tmp / "r.fastq.gz", tmp / "g.bam", tmp / "s.vcf", None, [tmp / "c.bam"], tmp / "out")
-            with gzip.open(tmp / "out" / "S.evidence.fastq.gz", "rt") as handle:
-                kept = [line[1:].split()[0] for i, line in enumerate(handle) if i % 4 == 0]
-            self.assertTrue((tmp / "out" / "S.evidence.genome.bam.bai").exists())
-            saved = json.loads((tmp / "out" / "S.evidence.json").read_text())
-        self.assertEqual(kept, ["circle", "near", "near", "mate"])
-        self.assertEqual((info["n_window_reads"], info["n_element_reads"], info["n_fastq_records_kept"]), (2, 1, 4))
-        self.assertEqual(saved["n_element_reads_outside_windows"], 1)
+            fx = SliceFixture(Path(tmp))
+            info = fx.run()
+            restored = fx.restored()
+            vcf_kept = (Path(tmp) / "out" / "S.sniffles.vcf.gz").exists()
+        # w1-w4 and z (both subreads) in a window, j1 a junction read, e0-e2 element reads; not far, not u
+        self.assertEqual(restored, sorted(r for r in fx.fastq if r[0] not in ("far", "u")))
+        self.assertEqual(info["n_records_kept"], 10)
+        self.assertEqual((info["preset"], info["n_reads"], info["read_n50"]), ("map-ont", 12, 100))
+        self.assertTrue(vcf_kept)
 
-    def test_sample_without_calls_keeps_element_reads_and_an_empty_genome_bam(self):
+    def test_cap_keeps_junction_reads_and_at_most_cap_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            info = fx.run(cap=2)
+            names = [n for n, _, _ in fx.restored()]
+        self.assertIn("j1", names)
+        self.assertEqual(info["n_window_reads_kept"], 2)  # window 5000-18000 holds w1-w4 and z
+        self.assertEqual(info["n_element_reads_kept"], 2)
+
+    def test_nanopore_qualities_are_binned_and_pacbio_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            fx.run(bin_qualities=True)
+            values = {c for _, _, q in fx.restored() for c in q}
+        self.assertTrue(values <= {chr(33 + v) for v in (3, 8, 13, 18, 23, 28, 35, 45)})
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp), preset="map-pb")
+            info = fx.run(bin_qualities=True)
+            restored = fx.restored()
+        self.assertFalse(info["qualities_binned"])
+        self.assertEqual(restored, sorted(r for r in fx.fastq if r[0] not in ("far", "u")))
+
+    def test_sample_without_calls_keeps_its_junction_and_element_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp), vcf=VCF.split("chr1\t")[0])
+            info = fx.run()
+        self.assertEqual((info["n_windows"], info["n_records_kept"]), (0, 4))  # j1, e0-e2
+
+    def test_deletion_needs_a_checked_slice(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "s.vcf").write_text(VCF.split("chr1")[0])
-            genome = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 100000}]}
-            write_bam(tmp / "g.bam", [("near", "chr1", 9000)], genome)
-            pysam.index(str(tmp / "g.bam"))
-            write_bam(tmp / "c.bam", [("circle", "bait", 10)], {"HD": {"VN": "1.6"}, "SQ": [{"SN": "bait", "LN": 3000}]})
-            with gzip.open(tmp / "r.fastq.gz", "wt") as handle:
-                handle.write("".join(f"@{n}\nACGT\n+\n!!!!\n" for n in ("near", "circle")))
-            info = make_slice("S", tmp / "r.fastq.gz", tmp / "g.bam", tmp / "s.vcf", None, [tmp / "c.bam"], tmp / "out")
-            with pysam.AlignmentFile(str(tmp / "out" / "S.evidence.genome.bam")) as bam:
-                self.assertEqual(sum(1 for _ in bam.fetch(until_eof=True)), 0)
-        self.assertEqual((info["n_windows"], info["n_fastq_records_kept"]), (0, 1))
+            fx = SliceFixture(tmp)
+            for d in ("fq", "align", "partial"):
+                (tmp / d).mkdir()
+            (tmp / "fq" / "S.fastq.gz").write_text("x")
+            (tmp / "align" / "S.sorted.bam").write_text("x")
+            (tmp / "samples.tsv").write_text("srr_accession\nS\n")
+            slices = tmp / "slices"
+            fx.run(out="slices/S")
+            cmd = [sys.executable, str(ROOT / "scripts" / "delete_sample_reads.py"), "--sample-list", str(tmp / "samples.tsv"),
+                   "--slice-dir", str(slices), "--fastq-dir", str(tmp / "fq"), "--align-dir", str(tmp / "align"),
+                   "--circle-dir", str(tmp / "circle"), "--partial-dir", str(tmp / "partial")]
+            no_marker = subprocess.run(cmd, capture_output=True, text=True)
+            kept = (tmp / "fq" / "S.fastq.gz").exists()
+            (slices / "S" / "SLICE_OK").write_text("0" * 32 + "\n")
+            wrong_md5 = subprocess.run(cmd, capture_output=True, text=True)
+            kept_again = (tmp / "fq" / "S.fastq.gz").exists()
+            (slices / "S" / "SLICE_OK").write_text(hashlib.md5((slices / "S" / "S.evidence.cram").read_bytes()).hexdigest())
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            gone = [not (tmp / p).exists() for p in ("fq/S.fastq.gz", "align/S.sorted.bam", "circle/S/S.circle.sorted.bam")]
+            slice_kept = (slices / "S" / "S.evidence.cram").exists()
+            log = list(csv.DictReader(open(slices / "deletion_log.tsv"), delimiter="\t"))
+        self.assertEqual((no_marker.returncode, kept), (1, True))
+        self.assertEqual((wrong_md5.returncode, kept_again), (1, True))
+        self.assertEqual((done.returncode, gone, slice_kept), (0, [True, True, True], True), done.stderr)
+        self.assertEqual([r["action"] for r in log][:2], ["kept", "kept"])
 
 
 if __name__ == "__main__":
