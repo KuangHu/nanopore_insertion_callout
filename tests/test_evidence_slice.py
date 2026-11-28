@@ -62,6 +62,21 @@ class TestEvidenceSlice(unittest.TestCase):
         self.assertEqual((info["n_window_reads"], info["n_element_reads"], info["n_fastq_records_kept"]), (2, 1, 4))
         self.assertEqual(saved["n_element_reads_outside_windows"], 1)
 
+    def test_sample_without_calls_keeps_element_reads_and_an_empty_genome_bam(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "s.vcf").write_text(VCF.split("chr1")[0])
+            genome = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 100000}]}
+            write_bam(tmp / "g.bam", [("near", "chr1", 9000)], genome)
+            pysam.index(str(tmp / "g.bam"))
+            write_bam(tmp / "c.bam", [("circle", "bait", 10)], {"HD": {"VN": "1.6"}, "SQ": [{"SN": "bait", "LN": 3000}]})
+            with gzip.open(tmp / "r.fastq.gz", "wt") as handle:
+                handle.write("".join(f"@{n}\nACGT\n+\n!!!!\n" for n in ("near", "circle")))
+            info = make_slice("S", tmp / "r.fastq.gz", tmp / "g.bam", tmp / "s.vcf", None, [tmp / "c.bam"], tmp / "out")
+            with pysam.AlignmentFile(str(tmp / "out" / "S.evidence.genome.bam")) as bam:
+                self.assertEqual(sum(1 for _ in bam.fetch(until_eof=True)), 0)
+        self.assertEqual((info["n_windows"], info["n_fastq_records_kept"]), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

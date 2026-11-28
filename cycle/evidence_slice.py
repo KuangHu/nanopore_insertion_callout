@@ -85,7 +85,9 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, vcf: Path, table: 
                     window_reads.add(read.query_name)
     genome_slice = out_dir / f"{sample_id}.evidence.genome.bam"
     pending = genome_slice.with_name(f".{genome_slice.name}.pending")
-    subprocess.run(["samtools", "view", "-b", "-M", "-L", str(bed), "-o", str(pending), str(genome_bam)], check=True)
+    # samtools refuses an empty region list: a sample without calls keeps the header only
+    regions = ["-M", "-L", str(bed)] if windows else ["-H"]
+    subprocess.run(["samtools", "view", "-b", *regions, "-o", str(pending), str(genome_bam)], check=True)
     pending.replace(genome_slice)
     subprocess.run(["samtools", "index", str(genome_slice)], check=True)
     bed.unlink()
