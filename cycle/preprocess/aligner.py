@@ -13,6 +13,7 @@ from typing import Optional
 import pysam
 
 from ..processes import run_checked_pipe
+from ..utils import sort_temp
 from .config import (
     DEFAULT_ALIGNMENT_DIR,
     DEFAULT_MINIMAP2_PRESET,
@@ -220,6 +221,7 @@ class Aligner:
             "samtools", "sort",
             "-@", str(self.threads),
             "-m", self.sort_memory,
+            *sort_temp(f"{sample_id}.genome"),
             "-o", str(pending_bam),
             "-",
         ]

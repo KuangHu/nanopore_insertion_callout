@@ -22,7 +22,7 @@ import pysam
 
 from ..processes import run_checked_pipe
 
-from ..utils import find_fastq
+from ..utils import find_fastq, sort_temp
 from .config import (
     DEFAULT_BOUNDARY_TOLERANCE,
     DEFAULT_MAX_TARGET_DUPLICATION,
@@ -261,6 +261,7 @@ class CircleFinder:
             "samtools", "sort",
             "-@", str(self.threads),
             "-m", self.sort_memory,
+            *sort_temp(f"{output_bam.stem}.circle"),
             "-o", str(pending_bam),
             "-",
         ]

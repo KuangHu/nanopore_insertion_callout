@@ -21,6 +21,7 @@ from typing import Optional
 import pysam
 
 from ..processes import run_checked_pipe
+from ..utils import sort_temp
 
 from .config import (
     DEFAULT_BREAKPOINT_TOLERANCE,
@@ -231,6 +232,7 @@ class PartialCircleDetector:
             "-n",  # name-sorted for split-read grouping
             "-@", str(self.threads),
             "-m", self.sort_memory,
+            *sort_temp(f"{output_bam.stem}.partial"),
             "-o", str(pending_bam),
             "-",
         ]

@@ -35,6 +35,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -44,6 +45,7 @@ from pathlib import Path
 import pysam
 
 from .provenance import write_provenance
+from .utils import sort_temp
 
 FLANK = 5000
 MATE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
@@ -214,7 +216,7 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
 
     # Genome records of the kept reads; kept FASTQ records without a primary genome record
     # (unmapped there, or another subread of the same ZMW) become unmapped records
-    pending_bam = out_dir / f".{sample_id}.slice.unsorted.bam"
+    pending_bam = Path(os.environ.get("CYCLE_TMP") or out_dir) / f".{sample_id}.slice.unsorted.bam"
     primary: dict[str, list[int]] = defaultdict(list)
     with pysam.AlignmentFile(str(genome_bam)) as bam, pysam.AlignmentFile(str(pending_bam), "wb", template=bam) as sink:
         for read in bam.fetch(until_eof=True):
@@ -236,7 +238,7 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
             sink.write(record)
     cram = out_dir / f"{sample_id}.evidence.cram"
     tmp_cram = out_dir / f".{sample_id}.evidence.cram.pending"
-    subprocess.run(f"samtools sort -@ 2 -o - {pending_bam} | samtools view -C -T {reference} "
+    subprocess.run(f"samtools sort -@ 2 {' '.join(sort_temp(sample_id + '.slice'))} -o - {pending_bam} | samtools view -C -T {reference} "
                    f"--output-fmt-option embed_ref=1 -o {tmp_cram} -", shell=True, check=True)
     pending_bam.unlink()
 

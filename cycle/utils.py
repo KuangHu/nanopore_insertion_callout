@@ -1,7 +1,15 @@
 """Shared utility functions used across Cycle subpackages."""
 
+import os
 import re
 from pathlib import Path
+
+
+def sort_temp(name: str) -> list[str]:
+    """samtools sort options putting its spill files in $CYCLE_TMP (node-local scratch of the job), or
+    none, which leaves them beside the output."""
+    tmp = os.environ.get("CYCLE_TMP")
+    return ["-T", str(Path(tmp) / f"{name}.sort")] if tmp else []
 
 
 def slugify(name: str) -> str:

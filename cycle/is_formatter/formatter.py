@@ -11,6 +11,7 @@ import csv
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -820,7 +821,8 @@ class ISFormatter:
         )
 
         # 3. Set up output directory
-        assembly_dir = sample_out / "assembly"
+        # assembly and polishing work: node-local scratch of the job when $CYCLE_TMP is set
+        assembly_dir = Path(os.environ["CYCLE_TMP"]) / sample_id / "assembly" if os.environ.get("CYCLE_TMP") else sample_out / "assembly"
         assembly_dir.mkdir(parents=True, exist_ok=True)
 
         # 4. Extract all reads from BAMs in a single pass, grouped by UUID
