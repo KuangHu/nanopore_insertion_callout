@@ -21,7 +21,7 @@ All steps run under conda environment `opfi` unless otherwise noted. Cycle calli
 ## 1. Download — Public sequencing reads
 
 **Tool:** kingfisher (v0.4.1)
-**Source:** ENA/SRA via `ena-ftp`, `aws-http`, `prefetch` (in order)
+**Source:** NCBI SRA via `prefetch`, then `aws-http`, then ENA via `ena-ftp` (in order)
 **Output:** `.fastq.gz` per accession
 
 Metadata retrieved via NCBI Entrez (BioProject, organism, instrument, total bases) and stored in per-chunk TSVs.

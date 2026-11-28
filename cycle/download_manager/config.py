@@ -22,7 +22,9 @@ REQUEST_DELAY = 0.4
 
 # Kingfisher download settings
 DEFAULT_DOWNLOAD_DIR = "data/sra_downloads"
-DEFAULT_DOWNLOAD_METHODS = ["ena-ftp", "aws-http", "prefetch"]
+# NCBI first: from a Lawrencium node, ENA FTP refused or reset connections at 20 concurrent runs
+# (pilot 2026-11-28, 0 of 99 complete) and has no FASTQ for some ERR runs; ENA is the last resort.
+DEFAULT_DOWNLOAD_METHODS = ["prefetch", "aws-http", "ena-ftp"]
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
 DEFAULT_EXTRACTION_THREADS = 8
