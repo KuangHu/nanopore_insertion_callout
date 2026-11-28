@@ -97,8 +97,11 @@ class SRADownloader:
         output file on success, None on failure (the last attempt's files stay for inspection).
         """
         for method in self.methods:
-            for leftover in self.output_dir.glob(f"{srr}[._]*"):
-                if leftover.is_file():
+            # a failed attempt's files (FASTQ, .sra, a prefetch folder) go before the next method
+            for leftover in [*self.output_dir.glob(f"{srr}[._]*"), self.output_dir / srr]:
+                if leftover.is_dir():
+                    shutil.rmtree(leftover)
+                elif leftover.exists():
                     leftover.unlink()
             result = self._download_with(srr, [method], expected_bases)
             if result is not None:
