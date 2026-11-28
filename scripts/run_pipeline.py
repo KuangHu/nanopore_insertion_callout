@@ -528,7 +528,12 @@ def main():
                     "bam": str(r["bam"]) if r["bam"] else "",
                     "status": "ok" if r["bam"] else "failed",
                 })
-            pd.DataFrame(rows).to_csv(status_path, sep="\t", index=False)
+            # Samples aligned before (another run on part of the table) keep their rows
+            table = pd.DataFrame(rows)
+            if status_path.exists():
+                earlier = pd.read_csv(status_path, sep="\t", dtype=str, keep_default_na=False)
+                table = pd.concat([earlier[~earlier.sample_id.isin(table.sample_id)], table])
+            table.to_csv(status_path, sep="\t", index=False)
             logger.info(f"Alignment status saved to {status_path}")
 
         if failed:
