@@ -165,5 +165,32 @@ class TestEvidenceSlice(unittest.TestCase):
         self.assertEqual([r["action"] for r in log][:2], ["kept", "kept"])
 
 
+class TestFailedSampleRetention(unittest.TestCase):
+    def test_first_failures_of_a_step_are_kept_in_full_and_later_ones_lose_their_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for d in ("fq", "align", "circle", "partial", "slices"):
+                (tmp / d).mkdir()
+            for s in ("F1", "F2", "D1"):
+                (tmp / "fq" / f"{s}.fastq.gz").write_text("x")
+                (tmp / "align" / f"{s}.sorted.bam").write_text("x")
+            (tmp / "samples.tsv").write_text("srr_accession\nF1\nF2\nD1\n")
+            (tmp / "status.tsv").write_text("sample_id\tstatus\tfailed_step\nF1\tfailed\talign\nF2\tfailed\talign\n"
+                                            "D1\tdone\t\n")
+            result = subprocess.run([sys.executable, str(ROOT / "scripts" / "delete_sample_reads.py"),
+                                     "--sample-list", str(tmp / "samples.tsv"), "--slice-dir", str(tmp / "slices"),
+                                     "--fastq-dir", str(tmp / "fq"), "--align-dir", str(tmp / "align"),
+                                     "--circle-dir", str(tmp / "circle"), "--partial-dir", str(tmp / "partial"),
+                                     "--status", str(tmp / "status.tsv"), "--keep-failed-dir", str(tmp / "keep"),
+                                     "--keep-failed-n", "1"], capture_output=True, text=True)
+            kept = sorted(p.name for p in (tmp / "keep" / "align" / "F1").iterdir())
+            f2_gone = not (tmp / "fq" / "F2.fastq.gz").exists() and not (tmp / "keep" / "align" / "F2").exists()
+            d1_kept = (tmp / "fq" / "D1.fastq.gz").exists()  # done but no checked slice
+        self.assertEqual(kept, ["F1.fastq.gz", "F1.sorted.bam"])
+        self.assertTrue(f2_gone)
+        self.assertTrue(d1_kept)
+        self.assertEqual(result.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
