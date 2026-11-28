@@ -4,8 +4,9 @@
 # usage: bash scripts/run_chunk.sh <sample tsv> <chunk dir>
 # Needs in the environment: ISFINDER_FASTA, TNP_HMM (Pfam transposase models), KEEP_FAILED_DIR
 # (run-wide folder for the data of the first failures of each step), DISK_LEDGER and DISK_BUDGET
-# (run-wide ledger folder and scratch budget in bytes, scripts/disk_budget.py), and the pipeline's
-# tools on PATH.
+# (run-wide ledger folder and transient scratch budget in bytes, scripts/disk_budget.py), optionally
+# KEPT_CAP (bytes kept on scratch by finished chunks and the failed folder), and the pipeline's tools
+# on PATH.
 # Disk: the chunk reserves BYTES_PER_BASE (3.2) x its bases + CHUNK_FIXED_BYTES (5e9, references and
 # indexes) before its first download and waits while that does not fit. Temporary files (sort spills,
 # assembly and polishing) go to a per-job folder on node-local /local when it has LOCAL_MIN_FREE_GB
@@ -37,6 +38,17 @@ CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 mkdir -p "$OUT"; cd "$OUT"
 LOG=$OUT/chunk.log
 NAME=$(basename "$OUT")
+
+# Folders on /local left by this user's killed jobs (cycle_<job id>_...): removed when their job is
+# no longer in the queue; nothing is removed when squeue cannot be asked
+if queued=$(squeue -h -u "$USER" -o %A 2>/dev/null); then
+  for stale in /local/cycle_*; do
+    [ -d "$stale" ] && [ -O "$stale" ] || continue
+    job=${stale#/local/cycle_}; job=${job%%_*}
+    [ "$job" = "${SLURM_JOB_ID:-$$}" ] && continue
+    grep -qx "$job" <<< "$queued" || { echo "removing $stale (job $job no longer queued)"; rm -rf "$stale"; }
+  done
+fi
 
 # Node-local temporary folder, removed on any exit
 free_gb=$(df -BG --output=avail /local 2>/dev/null | tail -1 | tr -dc 0-9)
@@ -95,7 +107,8 @@ gate() {
   need=$(awk -F'\t' -v k="${BYTES_PER_BASE:-3.2}" -v f="${CHUNK_FIXED_BYTES:-5e9}" \
     'NR==1{for(i=1;i<=NF;i++) if($i=="total_bases") c=i; next} {s+=$c} END{printf "%.0f", s*k+f}' "$TSV")
   python "$CODE/scripts/disk_budget.py" reserve --ledger "$DISK_LEDGER" --chunk "$NAME" --bytes "$need" \
-    --budget "$DISK_BUDGET" --failed-dir "$KEEP_FAILED_DIR" || { echo "CHUNK_GATE_EXIT=3 (disk budget)"; exit 3; }
+    --budget "$DISK_BUDGET" ${KEPT_CAP:+--kept-cap "$KEPT_CAP"} --failed-dir "$KEEP_FAILED_DIR" \
+    || { echo "CHUNK_GATE_EXIT=3 (disk budget)"; exit 3; }
   sample_disk & SAMPLER=$!
   python "$CODE/scripts/run_pipeline.py" --metadata "$TSV" --fastq-dir "$OUT/sra_downloads" --ref-dir "$OUT/reference_genomes" \
     --align-dir "$OUT/alignments" --steps download
