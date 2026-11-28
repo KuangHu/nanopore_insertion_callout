@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Completion gate for one chunk: a status table per sample, and failure if any sample failed.
+
+Usage:
+    python scripts/chunk_status.py --sample-list chunk.tsv --chunk-dir CHUNK --log chunk.log [--log ...] \
+        [--out CHUNK/sample_status.tsv]
+
+The chunk directory holds the usual step directories (sra_downloads, alignments, sniffles_output,
+circle_output, is_formatter_output, partial_circle_output, evidence_slices). Step exit codes are
+not trusted: each sample's outputs are checked step by step, and the samples each step listed in
+its failed_samples.tsv count as failed there. A sample is
+
+  done      every step it needed has its output (a sample whose circle step found no element
+            needs no formatter, annotation or partial-circle output)
+  excluded  refused at download as short reads
+  failed    the first step without its output is named, with the reason
+
+``memory`` is yes when the logs show the sample's step was killed (SIGKILL, SIGPIPE from a killed
+pipe partner, out of memory): such failures are retried once with more memory. The table is
+written to --out; the script exits 1 when any sample failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+STEPS = ["download", "align", "sniffles", "circle", "format", "orf", "evidence", "guide", "partial", "slice"]
+STEP_DIRS = {"download": "sra_downloads", "align": "alignments", "sniffles": "sniffles_output",
+             "circle": "circle_output", "format": "is_formatter_output", "partial": "partial_circle_output",
+             "slice": "evidence_slices"}
+MEMORY = re.compile(r"SIGKILL|SIGPIPE|Signals\.SIGKILL|out of memory|oom[-_ ]kill|MemoryError|Cannot allocate memory|"
+                    r"exit status -9|exit status 137|\bKilled\b", re.IGNORECASE)
+
+
+def rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with open(path, newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def sample_status(sid: str, chunk: Path, listed_failed: dict) -> tuple[str, str, str]:
+    """(status, failed step, reason) of one sample: the first step, in pipeline order, that listed
+    the sample as failed or left no output for it."""
+    download = {r.get("srr_accession"): r.get("download_status") for r in rows(chunk / "sra_downloads" / "download_status.tsv")}
+    if download.get(sid) == "short_reads":
+        return "excluded", "download", "short reads"
+    align = {r["sample_id"]: r for r in rows(chunk / "alignments" / "alignment_status.tsv")}
+    summary = chunk / "circle_output" / sid / f"{sid}_circle_summary.tsv"
+    fmt = chunk / "is_formatter_output" / sid
+    records = fmt / f"{sid}_is_records.json"
+    annotated = fmt / f"{sid}_is_records_annotated.json"
+
+    def has_records():
+        return records.exists() and bool(json.loads(records.read_text()))
+
+    checks = [
+        ("download", lambda: sid in download and download[sid] != "ok", f"download_status {download.get(sid)}"),
+        ("align", lambda: sid not in align or align[sid].get("status") != "ok"
+         or not (chunk / "alignments" / f"{sid}.sorted.bam").exists(), "no BAM with status ok"),
+        ("sniffles", lambda: not (chunk / "sniffles_output" / sid / f"{sid}.table.txt").exists(), "no insertion table"),
+        ("circle", lambda: not summary.exists(), "no circle summary"),
+        # a sample whose circle step found no element needs nothing more until its slice
+        ("format", lambda: bool(rows(summary)) and not fmt.is_dir(), "no formatter output"),
+        ("orf", lambda: has_records() and not annotated.exists(), "no annotated records"),
+        ("evidence", lambda: has_records() and "boundary_convention" not in json.loads(annotated.read_text())[0],
+         "records without element evidence"),
+        ("guide", lambda: has_records() and not (fmt / f"{sid}_is_records_guide.json").exists(), "no guide records"),
+        ("partial", lambda: has_records() and not (chunk / "partial_circle_output" / sid / "complete.json").exists(),
+         "partial-circle step not complete"),
+        ("slice", lambda: not (chunk / "evidence_slices" / sid / "SLICE_OK").exists(), "no checked evidence slice"),
+    ]
+    for step, missing, reason in checks:
+        if sid in listed_failed.get(step, set()):
+            return "failed", step, f"listed as failed by the {step} step"
+        if missing():
+            return "failed", step, reason
+    return "done", "", ""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sample-list", required=True)
+    parser.add_argument("--chunk-dir", required=True)
+    parser.add_argument("--log", action="append", default=[], help="chunk log(s) searched for memory kills")
+    parser.add_argument("--out")
+    args = parser.parse_args()
+    chunk = Path(args.chunk_dir)
+    samples = [r["srr_accession"] for r in rows(Path(args.sample_list))]
+    listed_failed = {step: {r.get("sample_id") for r in rows(chunk / d / "failed_samples.tsv")} for step, d in STEP_DIRS.items()}
+    listed_failed["slice"] = {r.get("sample_id") for r in rows(chunk / "evidence_slices" / "slice_failed.tsv")}
+    log_lines = [line for path in args.log if Path(path).exists() for line in open(path, errors="replace")]
+
+    table = []
+    for sid in samples:
+        status, step, reason = sample_status(sid, chunk, listed_failed)
+        memory = status == "failed" and any(sid in line and MEMORY.search(line) for line in log_lines)
+        table.append({"sample_id": sid, "status": status, "failed_step": step, "reason": reason,
+                      "memory": "yes" if memory else "no"})
+    out = Path(args.out) if args.out else chunk / "sample_status.tsv"
+    with open(out, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(table[0]) if table else ["sample_id"], delimiter="\t",
+                                lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(table)
+    counts = {s: sum(r["status"] == s for r in table) for s in ("done", "excluded", "failed")}
+    print(f"{args.chunk_dir}: {counts}; memory-type failures {sum(r['memory'] == 'yes' for r in table)} -> {out}")
+    if counts["failed"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

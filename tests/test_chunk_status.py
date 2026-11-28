@@ -1,0 +1,48 @@
+"""The chunk gate trusts outputs, not exit codes."""
+
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+class TestChunkStatus(unittest.TestCase):
+    def test_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp)
+            write(c / "samples.tsv", "srr_accession\nDONE\nNOREC\nKILLED\nSHORT\n")
+            write(c / "sra_downloads/download_status.tsv",
+                  "srr_accession\tdownload_status\nDONE\tok\nNOREC\tok\nKILLED\tok\nSHORT\tshort_reads\n")
+            write(c / "alignments/alignment_status.tsv", "sample_id\tstatus\nDONE\tok\nNOREC\tok\nKILLED\tfailed\n")
+            for s in ("DONE", "NOREC"):
+                write(c / f"alignments/{s}.sorted.bam", "x")
+                write(c / f"sniffles_output/{s}/{s}.table.txt", "UUID\n")
+                write(c / f"evidence_slices/{s}/SLICE_OK", "md5\n")
+            write(c / "circle_output/DONE/DONE_circle_summary.tsv", "is_uuid\nu1\n")
+            write(c / "circle_output/NOREC/NOREC_circle_summary.tsv", "is_uuid\n")  # no element: nothing more needed
+            fmt = c / "is_formatter_output/DONE"
+            write(fmt / "DONE_is_records.json", json.dumps([{"is_id": "u1"}]))
+            write(fmt / "DONE_is_records_annotated.json", json.dumps([{"is_id": "u1", "boundary_convention": "as_called"}]))
+            write(fmt / "DONE_is_records_guide.json", "[]")
+            write(c / "partial_circle_output/DONE/complete.json", "{}")
+            write(c / "chunk.log", "Alignment pipeline failed for KILLED: died with <Signals.SIGPIPE: 13>\n")
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/chunk_status.py"), "--sample-list", str(c / "samples.tsv"),
+                                     "--chunk-dir", str(c), "--log", str(c / "chunk.log")], capture_output=True, text=True)
+            table = {r["sample_id"]: r for r in csv.DictReader(open(c / "sample_status.tsv"), delimiter="\t")}
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((table["DONE"]["status"], table["NOREC"]["status"], table["SHORT"]["status"]), ("done", "done", "excluded"))
+        self.assertEqual((table["KILLED"]["status"], table["KILLED"]["failed_step"], table["KILLED"]["memory"]), ("failed", "align", "yes"))
+
+
+if __name__ == "__main__":
+    unittest.main()
