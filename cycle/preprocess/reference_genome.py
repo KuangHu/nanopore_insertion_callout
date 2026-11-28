@@ -11,7 +11,7 @@ from typing import Optional
 
 import pandas as pd
 
-from .config import DEFAULT_REFERENCE_DIR
+from .config import DEFAULT_REFERENCE_DIR, MAX_REFERENCE_BP
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class ReferenceGenomeResolver:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.overrides: dict[str, str] = {}
+        self.refused: dict[str, tuple[str, int]] = {}  # organism -> (accession, length) over MAX_REFERENCE_BP
         if override_tsv and Path(override_tsv).exists():
             df = pd.read_csv(override_tsv, sep="\t")
             self.overrides = dict(zip(df["organism"], df["accession"]))
@@ -85,27 +86,48 @@ class ReferenceGenomeResolver:
         Returns:
             Dict with keys {accession, fasta, fai} or None.
         """
-        # Manual override
+        # Manual override, then tier 1: exact name + --reference, then tier 2: genus only
         if organism in self.overrides:
             accession = self.overrides[organism]
             logger.info(f"Using manual override for {organism}: {accession}")
-            return self._download(accession)
+        else:
+            accession = self._query_taxon(organism, reference=True)
+            genus = self._extract_genus(organism)
+            if not accession and genus != organism:
+                logger.info(f"  Falling back to genus: {genus}")
+                accession = self._query_taxon(genus, reference=True)
+        if not accession:
+            logger.warning(f"No reference genome found for: {organism}")
+            return None
 
-        # Tier 1: exact name + --reference
-        accession = self._query_taxon(organism, reference=True)
-        if accession:
-            return self._download(accession)
+        # Size gate, before the download when NCBI reports the length, else on the FASTA
+        length = self._length(accession)
+        if length and length > MAX_REFERENCE_BP:
+            return self._refuse(organism, accession, length)
+        info = self._download(accession)
+        if info:
+            length = sum(int(line.split("\t")[1]) for line in open(info["fai"]))
+            if length > MAX_REFERENCE_BP:
+                for path in (info["fasta"], info["fai"]):
+                    Path(path).unlink(missing_ok=True)
+                return self._refuse(organism, accession, length)
+        return info
 
-        # Tier 2: genus-only
-        genus = self._extract_genus(organism)
-        if genus != organism:
-            logger.info(f"  Falling back to genus: {genus}")
-            accession = self._query_taxon(genus, reference=True)
-            if accession:
-                return self._download(accession)
-
-        logger.warning(f"No reference genome found for: {organism}")
+    def _refuse(self, organism: str, accession: str, length: int) -> None:
+        logger.error(f"Reference refused for {organism}: {accession} is {length:,} bp (> {MAX_REFERENCE_BP:,})")
+        self.refused[organism] = (accession, length)
         return None
+
+    @staticmethod
+    def _length(accession: str) -> Optional[int]:
+        """Total sequence length NCBI reports for an assembly, or None."""
+        try:
+            ret = subprocess.run(["datasets", "summary", "genome", "accession", accession, "--as-json-lines"],
+                                 capture_output=True, text=True, timeout=60)
+            record = json.loads(ret.stdout.splitlines()[0])
+            return int(record["assembly_stats"]["total_sequence_length"])
+        except (subprocess.TimeoutExpired, IndexError, KeyError, ValueError, json.JSONDecodeError):
+            return None
 
     # ------------------------------------------------------------------
     # Internal: NCBI datasets queries

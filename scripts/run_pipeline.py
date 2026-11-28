@@ -363,6 +363,16 @@ def main():
 
     metadata = pd.read_csv(args.metadata, sep="\t")
     logger.info(f"Loaded {len(metadata)} samples from {args.metadata}")
+    # Metagenome runs are not isolates: their labels resolve to host genomes (human, pig) or to
+    # metagenome assemblies, not to the genome the reads came from
+    metagenome = metadata.get("organism", pd.Series("", index=metadata.index)).fillna("").str.contains("metagenome", case=False)
+    if metagenome.any():
+        Path(args.fastq_dir).mkdir(parents=True, exist_ok=True)
+        excluded = metadata.loc[metagenome, ["srr_accession", "organism"]].assign(reason="metagenome")
+        excluded.rename(columns={"srr_accession": "sample_id"}).to_csv(
+            Path(args.fastq_dir) / "excluded_samples.tsv", sep="\t", index=False)
+        metadata = metadata[~metagenome]
+        logger.info(f"Excluded {int(metagenome.sum())} metagenome runs; {len(metadata)} samples left")
 
     fastq_dir = Path(args.fastq_dir)
     steps = set(args.steps)
@@ -406,6 +416,9 @@ def main():
             override_tsv=Path(args.override_tsv) if args.override_tsv else None,
         )
         ref_map = resolver.resolve_all(metadata)
+        pd.DataFrame([{"organism": o, "accession": a, "length": n} for o, (a, n) in resolver.refused.items()],
+                     columns=["organism", "accession", "length"]).to_csv(
+            Path(args.ref_dir) / "reference_refused.tsv", sep="\t", index=False)
 
         # Save organism -> reference mapping for use by later steps in separate jobs
         status_path = Path(args.ref_dir) / "resolve_status.tsv"
@@ -478,6 +491,9 @@ def main():
 
         sample_map = []
         skipped = 0
+        refused_path = Path(args.ref_dir) / "reference_refused.tsv"
+        refused = set(pd.read_csv(refused_path, sep="\t").organism) if refused_path.exists() else set()
+        excluded = []
         for _, row in metadata.iterrows():
             sid = row["srr_accession"]
             org = row.get("organism", "")
@@ -487,6 +503,10 @@ def main():
                 continue
 
             ref_info = ref_map.get(org)
+            if not ref_info and org in refused:
+                logger.warning(f"{sid}: the reference of {org} was refused (> 20 Mb); excluded")
+                excluded.append({"sample_id": sid, "organism": org, "reason": "reference_too_large"})
+                continue
             if not ref_info:
                 logger.warning(f"No reference for {sid} ({org}), skipping")
                 skipped += 1
@@ -510,6 +530,8 @@ def main():
                 "platform": row.get("platform", ""),
             })
 
+        if excluded:
+            pd.DataFrame(excluded).to_csv(Path(args.align_dir) / "excluded_samples.tsv", sep="\t", index=False)
         if skipped:
             logger.info(f"Skipped {skipped} samples (no ref or FASTQ)")
 
@@ -527,6 +549,7 @@ def main():
                     "reference": str(r["reference_fasta"]),
                     "bam": str(r["bam"]) if r["bam"] else "",
                     "status": "ok" if r["bam"] else "failed",
+                    "mapping_rate": r.get("mapping_rate", ""),
                 })
             # Samples aligned before (another run on part of the table) keep their rows
             table = pd.DataFrame(rows)

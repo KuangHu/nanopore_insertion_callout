@@ -12,12 +12,17 @@ its failed_samples.tsv count as failed there. A sample is
 
   done      every step it needed has its output (a sample whose circle step found no element
             needs no formatter, annotation or partial-circle output)
-  excluded  refused at download as short reads
+  excluded  a metagenome run, refused at download as short reads, or its reference was refused
+            as too large (sra_downloads/ and alignments/excluded_samples.tsv)
   failed    the first step without its output is named, with the reason
 
 ``memory`` is yes when the logs show the sample's step was killed (SIGKILL, SIGPIPE from a killed
-pipe partner, out of memory): such failures are retried once with more memory. The table is
-written to --out; the script exits 1 when any sample failed.
+pipe partner, out of memory): such failures are retried once with more memory. ``flag`` is
+reference_mismatch when fewer than --min-mapping-rate of the sample's primary reads aligned to its
+reference (panel: median 0.92; the four samples under 0.05 were a metagenome, two runs labelled
+"bacterium" and a likely mislabelled run; PacBio RS runs sit at 0.08-0.45 because many ZMWs give
+only short unmappable subreads). The table is written to --out; the script exits 1 when any sample
+failed.
 """
 
 from __future__ import annotations
@@ -47,6 +52,10 @@ def rows(path: Path) -> list[dict]:
 def sample_status(sid: str, chunk: Path, listed_failed: dict) -> tuple[str, str, str]:
     """(status, failed step, reason) of one sample: the first step, in pipeline order, that listed
     the sample as failed or left no output for it."""
+    for listed in (chunk / "sra_downloads" / "excluded_samples.tsv", chunk / "alignments" / "excluded_samples.tsv"):
+        reason = {r["sample_id"]: r["reason"] for r in rows(listed)}.get(sid)
+        if reason:
+            return "excluded", listed.parent.name, reason
     download = {r.get("srr_accession"): r.get("download_status") for r in rows(chunk / "sra_downloads" / "download_status.tsv")}
     if download.get(sid) == "short_reads":
         return "excluded", "download", "short reads"
@@ -89,6 +98,7 @@ def main() -> None:
     parser.add_argument("--chunk-dir", required=True)
     parser.add_argument("--log", action="append", default=[], help="chunk log(s) searched for memory kills")
     parser.add_argument("--out")
+    parser.add_argument("--min-mapping-rate", type=float, default=0.05)
     args = parser.parse_args()
     chunk = Path(args.chunk_dir)
     samples = [r["srr_accession"] for r in rows(Path(args.sample_list))]
@@ -96,12 +106,15 @@ def main() -> None:
     listed_failed["slice"] = {r.get("sample_id") for r in rows(chunk / "evidence_slices" / "slice_failed.tsv")}
     log_lines = [line for path in args.log if Path(path).exists() for line in open(path, errors="replace")]
 
+    rate = {r["sample_id"]: r.get("mapping_rate", "") for r in rows(chunk / "alignments" / "alignment_status.tsv")}
     table = []
     for sid in samples:
         status, step, reason = sample_status(sid, chunk, listed_failed)
         memory = status == "failed" and any(sid in line and MEMORY.search(line) for line in log_lines)
+        low = rate.get(sid) not in (None, "") and float(rate[sid]) < args.min_mapping_rate
         table.append({"sample_id": sid, "status": status, "failed_step": step, "reason": reason,
-                      "memory": "yes" if memory else "no"})
+                      "memory": "yes" if memory else "no", "mapping_rate": rate.get(sid, ""),
+                      "flag": "reference_mismatch" if low else ""})
     out = Path(args.out) if args.out else chunk / "sample_status.tsv"
     with open(out, "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(table[0]) if table else ["sample_id"], delimiter="\t",
@@ -109,7 +122,8 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(table)
     counts = {s: sum(r["status"] == s for r in table) for s in ("done", "excluded", "failed")}
-    print(f"{args.chunk_dir}: {counts}; memory-type failures {sum(r['memory'] == 'yes' for r in table)} -> {out}")
+    print(f"{args.chunk_dir}: {counts}; memory-type failures {sum(r['memory'] == 'yes' for r in table)}; "
+          f"reference mismatch {sum(r['flag'] == 'reference_mismatch' for r in table)} -> {out}")
     if counts["failed"]:
         sys.exit(1)
 

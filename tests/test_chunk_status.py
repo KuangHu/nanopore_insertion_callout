@@ -20,10 +20,12 @@ class TestChunkStatus(unittest.TestCase):
     def test_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             c = Path(tmp)
-            write(c / "samples.tsv", "srr_accession\nDONE\nNOREC\nKILLED\nSHORT\n")
+            write(c / "samples.tsv", "srr_accession\nDONE\nNOREC\nKILLED\nSHORT\nMETA\n")
+            write(c / "sra_downloads/excluded_samples.tsv", "sample_id\torganism\treason\nMETA\tpig metagenome\tmetagenome\n")
             write(c / "sra_downloads/download_status.tsv",
                   "srr_accession\tdownload_status\nDONE\tok\nNOREC\tok\nKILLED\tok\nSHORT\tshort_reads\n")
-            write(c / "alignments/alignment_status.tsv", "sample_id\tstatus\nDONE\tok\nNOREC\tok\nKILLED\tfailed\n")
+            write(c / "alignments/alignment_status.tsv",
+                  "sample_id\tstatus\tmapping_rate\nDONE\tok\t0.93\nNOREC\tok\t0.01\nKILLED\tfailed\t\n")
             for s in ("DONE", "NOREC"):
                 write(c / f"alignments/{s}.sorted.bam", "x")
                 write(c / f"sniffles_output/{s}/{s}.table.txt", "UUID\n")
@@ -42,6 +44,8 @@ class TestChunkStatus(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual((table["DONE"]["status"], table["NOREC"]["status"], table["SHORT"]["status"]), ("done", "done", "excluded"))
         self.assertEqual((table["KILLED"]["status"], table["KILLED"]["failed_step"], table["KILLED"]["memory"]), ("failed", "align", "yes"))
+        self.assertEqual((table["META"]["status"], table["META"]["reason"]), ("excluded", "metagenome"))
+        self.assertEqual((table["DONE"]["flag"], table["NOREC"]["flag"]), ("", "reference_mismatch"))
 
 
 if __name__ == "__main__":

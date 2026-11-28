@@ -247,6 +247,15 @@ class Aligner:
         logger.info(f"  → {bam} + .bai")
         return bam
 
+    def mapping_rate(self, bam: Path) -> float | str:
+        """Share of primary reads aligned to the reference (samtools flagstat), or "" when unknown."""
+        ret = subprocess.run(["samtools", "flagstat", "-@", str(self.threads), "-O", "tsv", str(bam)],
+                             capture_output=True, text=True)
+        counts = {f[2]: int(f[0]) for f in (line.split("\t") for line in ret.stdout.splitlines()) if len(f) == 3 and f[0].isdigit()}
+        if ret.returncode != 0 or not counts.get("primary"):
+            return ""
+        return round(counts.get("primary mapped", 0) / counts["primary"], 4)
+
     def align_batch(
         self,
         sample_map: list[dict],
@@ -284,7 +293,7 @@ class Aligner:
             finally:
                 if reads != fastq:
                     reads.unlink(missing_ok=True)
-            results.append({**entry, "bam": bam})
+            results.append({**entry, "bam": bam, "mapping_rate": self.mapping_rate(bam) if bam else ""})
 
         ok = sum(1 for r in results if r["bam"])
         logger.info(f"Alignment complete: {ok}/{len(results)} succeeded")

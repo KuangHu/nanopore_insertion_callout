@@ -8,6 +8,9 @@ DEFAULT_ALIGNMENT_DIR = "data/alignments"
 DEFAULT_MINIMAP2_PRESET = "map-ont"
 DEFAULT_THREADS = 8
 DEFAULT_SORT_MEMORY = "4G"
+# References longer than this are refused: no bacterial genome comes near it, and a host genome
+# (human 3.1 Gb, pig 2.7 Gb) resolved from a metagenome label costs gigabytes of index per chunk.
+MAX_REFERENCE_BP = 20_000_000
 
 # ── IS reference ─────────────────────────────────────────────────────
 DEFAULT_IS_REFERENCE_DIR = "data/is_reference"
