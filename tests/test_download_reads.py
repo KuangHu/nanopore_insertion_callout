@@ -68,5 +68,45 @@ class TestDownloadCounts(unittest.TestCase):
         self.assertEqual(row["download_status"], "failed")
 
 
+class TestDownloadRetry(unittest.TestCase):
+    """A method whose download is unusable is followed by the next method."""
+
+    def run_batch(self, by_method):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        tried = []
+
+        def kingfisher(cmd, **kwargs):
+            method = cmd[cmd.index("-m") + 1]
+            tried.append(method)
+            data = by_method.get(method)
+            if data is None:
+                return subprocess.CompletedProcess(cmd, 1, "", "failed")
+            (out / "SRR1.fastq.gz").write_bytes(data)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch("shutil.which", return_value="/fake/kingfisher"):
+            downloader = SRADownloader(output_dir=str(out), methods=["prefetch", "aws-http", "ena-ftp"])
+        with patch("cycle.download_manager.sra_download.subprocess.run", side_effect=kingfisher):
+            table = downloader.download_batch(pd.DataFrame({"srr_accession": ["SRR1"], "total_bases": [10000]}))
+        return table.iloc[0], tried
+
+    def test_cut_short_then_whole(self):
+        row, tried = self.run_batch({"prefetch": fastq(2000, n=5)[:-30], "aws-http": fastq(2000, n=5)})
+        self.assertEqual((row["download_status"], row["download_method"]), ("ok", "aws-http"))
+        self.assertEqual(tried, ["prefetch", "aws-http"])
+
+    def test_wrong_bases_then_ena(self):
+        row, tried = self.run_batch({"prefetch": fastq(2000, n=4), "ena-ftp": fastq(2000, n=5)})
+        self.assertEqual((row["download_status"], row["download_method"]), ("ok", "ena-ftp"))
+        self.assertEqual(tried, ["prefetch", "aws-http", "ena-ftp"])
+
+    def test_every_method_fails(self):
+        row, tried = self.run_batch({"prefetch": fastq(2000, n=4)})
+        self.assertEqual((row["download_status"], row["download_method"]), ("count_mismatch", ""))
+        self.assertEqual(len(tried), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

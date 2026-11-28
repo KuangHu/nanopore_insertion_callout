@@ -44,6 +44,7 @@ class SRADownloader:
             raise RuntimeError("kingfisher not found in PATH. Install kingfisher.")
         self.short_read_runs: set[str] = set()
         self.count_mismatch_runs: set[str] = set()
+        self.method_used: dict[str, str] = {}
 
     @staticmethod
     def _longest_read(path: Path) -> int:
@@ -58,12 +59,12 @@ class SRADownloader:
                     break
         return longest
 
-    def _build_cmd(self, accessions: list[str]) -> list[str]:
+    def _build_cmd(self, accessions: list[str], methods: Optional[list[str]] = None) -> list[str]:
         """Build the kingfisher get command."""
         cmd = [
             "kingfisher", "get",
             "-r", *accessions,
-            "-m", *self.methods,
+            "-m", *(methods or self.methods),
             "-f", self.output_format,
             "--output-directory", str(self.output_dir),
             "--download-threads", str(self.download_threads),
@@ -88,11 +89,30 @@ class SRADownloader:
         return reads, bases
 
     def download_one(self, srr: str, expected_bases: Optional[int] = None) -> Optional[Path]:
-        """Download a single SRR accession.
+        """Download a single SRR accession, trying each method in turn.
 
-        Returns path to the output file on success, None on failure.
+        A method whose download fails, is cut short or has the wrong number of bases is followed
+        by the next one (leftovers of the failed attempt are removed first); a short-read run is
+        not retried. The method that worked is kept in ``method_used``. Returns the path to the
+        output file on success, None on failure (the last attempt's files stay for inspection).
         """
-        cmd = self._build_cmd([srr])
+        for method in self.methods:
+            for leftover in self.output_dir.glob(f"{srr}[._]*"):
+                if leftover.is_file():
+                    leftover.unlink()
+            result = self._download_with(srr, [method], expected_bases)
+            if result is not None:
+                self.method_used[srr] = method
+                self.count_mismatch_runs.discard(srr)
+                return result
+            if srr in self.short_read_runs:
+                return None
+            logger.warning(f"{srr}: no usable download by {method}")
+        return None
+
+    def _download_with(self, srr: str, methods: list[str], expected_bases: Optional[int]) -> Optional[Path]:
+        """One kingfisher attempt with the given methods, checked; None when it gave no usable download."""
+        cmd = self._build_cmd([srr], methods)
         logger.info(f"Downloading {srr}: {' '.join(cmd)}")
 
         ret = subprocess.run(cmd, capture_output=True, text=True)
@@ -217,6 +237,7 @@ class SRADownloader:
 
         df["fastq_path"] = paths
         df["download_status"] = statuses
+        df["download_method"] = [self.method_used.get(a, "") for a in accessions]
 
         ok = sum(1 for s in statuses if s == "ok")
         logger.info(f"Download complete: {ok}/{len(df)} succeeded")
