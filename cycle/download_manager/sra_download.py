@@ -43,6 +43,7 @@ class SRADownloader:
         if not shutil.which("kingfisher"):
             raise RuntimeError("kingfisher not found in PATH. Install kingfisher.")
         self.short_read_runs: set[str] = set()
+        self.count_mismatch_runs: set[str] = set()
 
     @staticmethod
     def _longest_read(path: Path) -> int:
@@ -71,7 +72,22 @@ class SRADownloader:
         ]
         return cmd
 
-    def download_one(self, srr: str) -> Optional[Path]:
+    @staticmethod
+    def _count(path: Path) -> Optional[tuple[int, int]]:
+        """(reads, bases) of a FASTQ, read once to the end; None when it is cut short or corrupt."""
+        opener = gzip.open if path.suffix == ".gz" else open
+        reads = bases = 0
+        try:
+            with opener(path, "rb") as handle:
+                for n, line in enumerate(handle):
+                    if n % 4 == 1:
+                        reads += 1
+                        bases += len(line.rstrip(b"\r\n"))
+        except (OSError, EOFError):
+            return None
+        return reads, bases
+
+    def download_one(self, srr: str, expected_bases: Optional[int] = None) -> Optional[Path]:
         """Download a single SRR accession.
 
         Returns path to the output file on success, None on failure.
@@ -100,17 +116,22 @@ class SRADownloader:
 
         if matches:
             logger.info(f"  -> {[f.name for f in matches]}")
-            # kingfisher can report success for a file cut short; such a file is not a download
+            # kingfisher can report success for a file cut short, and SRA gives no checksum: each
+            # file is read to the end once, and its bases must add up to the run's total_bases
+            # (read counts differ from spots for PacBio: empty ZMWs are dropped, some spots hold two
+            # reads). The files stay for inspection; download_status.tsv marks the run failed.
+            reads = bases = 0
             for path in matches:
-                if path.suffix == ".gz":
-                    try:
-                        with gzip.open(path, "rb") as handle:
-                            while handle.read(1 << 24):
-                                pass
-                    except (OSError, EOFError) as exc:
-                        # The file stays for inspection; download_status.tsv marks the run failed
-                        logger.error(f"Truncated or corrupt download for {srr}: {path.name}: {exc}")
-                        return None
+                counts = self._count(path)
+                if counts is None:
+                    logger.error(f"Truncated or corrupt download for {srr}: {path.name}")
+                    return None
+                reads, bases = reads + counts[0], bases + counts[1]
+            logger.info(f"  {srr}: {reads} reads, {bases} bases")
+            if expected_bases is not None and bases != expected_bases:
+                logger.error(f"{srr}: {bases} bases downloaded, metadata says {expected_bases}")
+                self.count_mismatch_runs.add(srr)
+                return None
             # A short-read run (in one file or as _1/_2 mates) is refused; long reads split over
             # _1 and _2 are joined into one single-end file
             short = [path.name for path in matches if self._longest_read(path) < MIN_LONG_READ]
@@ -163,6 +184,7 @@ class SRADownloader:
         statuses = []
 
         accessions = list(df[accession_col])
+        expected = dict(zip(accessions, df["total_bases"])) if "total_bases" in df else {}
 
         for i in range(0, len(accessions), batch_size):
             batch = accessions[i : i + batch_size]
@@ -172,9 +194,11 @@ class SRADownloader:
             )
 
             if batch_size == 1:
-                result = self.download_one(batch[0])
+                bases = expected.get(batch[0])
+                result = self.download_one(batch[0], int(bases) if pd.notna(bases) and bases else None)
                 paths.append(str(result) if result else "")
-                statuses.append("ok" if result else "short_reads" if batch[0] in self.short_read_runs else "failed")
+                statuses.append("ok" if result else "short_reads" if batch[0] in self.short_read_runs
+                                else "count_mismatch" if batch[0] in self.count_mismatch_runs else "failed")
             else:
                 # Batch call — kingfisher handles multiple accessions
                 cmd = self._build_cmd(batch)
