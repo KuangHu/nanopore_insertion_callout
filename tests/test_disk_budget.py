@@ -25,12 +25,30 @@ class TestDiskBudget(unittest.TestCase):
                                                  "--budget", "100", "--poll", "1"], stdout=subprocess.PIPE, text=True)
             with self.assertRaises(subprocess.TimeoutExpired):
                 waiting.wait(timeout=3)  # 60 + 50 > 100: b waits
-            self.assertEqual(self.run_cmd("release", "--ledger", ledger, "--chunk", "a", "--kept-bytes", "10").returncode, 0)
-            self.assertEqual(waiting.wait(timeout=10), 0)  # 10 kept + 50 fits
-            never = self.run_cmd("reserve", "--ledger", ledger, "--chunk", "c", "--bytes", "95", "--budget", "100")
+            self.assertEqual(self.run_cmd("release", "--ledger", ledger, "--chunk", "a", "--kept-bytes", "80").returncode, 0)
+            self.assertEqual(waiting.wait(timeout=10), 0)  # kept data does not count against the transient budget
+            too_big = self.run_cmd("reserve", "--ledger", ledger, "--chunk", "c", "--bytes", "101", "--budget", "100")
             report = self.run_cmd("report", "--ledger", ledger, "--budget", "100")
-        self.assertEqual(never.returncode, 2)  # 10 kept by a: 95 can never fit
+        self.assertEqual(too_big.returncode, 2)
         self.assertIn("reserved 0.0 GB by 1 running chunks", report.stdout)
+
+    def test_kept_cap_holds_new_chunks_until_finished_ones_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ledger, root, dest = str(tmp / "ledger"), tmp / "chunks", tmp / "long_term"
+            (root / "a" / "slices").mkdir(parents=True)
+            (root / "a" / "slices" / "S.cram").write_bytes(b"x" * 1000)
+            self.run_cmd("reserve", "--ledger", ledger, "--chunk", "a", "--bytes", "10", "--budget", "100")
+            self.run_cmd("release", "--ledger", ledger, "--chunk", "a", "--kept-bytes", "1000")
+            waiting = subprocess.Popen(BUDGET + ["reserve", "--ledger", ledger, "--chunk", "b", "--bytes", "10", "--budget", "100",
+                                                 "--kept-cap", "500", "--poll", "1"], stdout=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=3)  # 1000 kept >= 500 cap
+            moved = self.run_cmd("move", "--ledger", ledger, "--chunks-root", str(root), "--dest", str(dest))
+            self.assertEqual(moved.returncode, 0, moved.stderr)
+            self.assertEqual(waiting.wait(timeout=10), 0)
+            self.assertEqual((dest / "a" / "slices" / "S.cram").read_bytes(), b"x" * 1000)
+            self.assertFalse((root / "a").exists())
 
     def test_sort_spills_go_to_the_job_folder_when_set(self):
         import os
