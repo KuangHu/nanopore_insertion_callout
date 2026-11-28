@@ -21,7 +21,9 @@ which every step after Sniffles can be rerun (``samtools fastq`` gives back the 
   <sample>.evidence.json       counts, read statistics, minimap2 preset, CRAM checksum
   provenance_evidence_slice.json
 
-The CRAM is checked before the slice counts as written: ``samtools fastq`` must give back
+The reads come back with ``restore_fastq`` (scripts/slice_to_fastq.py), not ``samtools fastq``:
+samtools 1.17 drops records that share a name with the one before, which CLR subreads of one ZMW
+do. The CRAM is checked before the slice counts as written: ``restore_fastq`` must give back
 exactly the kept FASTQ records (names, bases and qualities, as a multiset), and its md5 is
 recorded. Any failure raises, so the caller marks the sample failed.
 """
@@ -125,6 +127,23 @@ def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None, 
     return names
 
 
+COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+def restore_fastq(cram: Path, reference: Path | None = None):
+    """The slice's reads as (name, bases, qualities), in the CRAM's order: every primary and
+    unmapped record, turned back to the read's own strand."""
+    with pysam.AlignmentFile(str(cram), reference_filename=str(reference) if reference else None) as handle:
+        for read in handle.fetch(until_eof=True):
+            if read.is_secondary or read.is_supplementary:
+                continue
+            seq = read.query_sequence or ""
+            qual = pysam.array_to_qualitystring(read.query_qualities) if read.query_qualities is not None else ""
+            if read.is_reverse:
+                seq, qual = seq.translate(COMPLEMENT)[::-1], qual[::-1]
+            yield read.query_name, seq, qual
+
+
 def _digest(records) -> str:
     """Order-free checksum of (name, bases, qualities) records."""
     total = Counter(hashlib.md5(f"{n}\t{s}\t{q}".encode()).hexdigest() for n, s, q in records)
@@ -221,10 +240,8 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
                    f"--output-fmt-option embed_ref=1 -o {tmp_cram} -", shell=True, check=True)
     pending_bam.unlink()
 
-    # Check: samtools fastq gives back exactly the kept records
-    out = subprocess.run(["samtools", "fastq", str(tmp_cram)], capture_output=True, text=True, check=True).stdout
-    lines = out.split("\n")
-    restored = [(lines[i][1:].split()[0], lines[i + 1], lines[i + 3]) for i in range(0, len(lines) - 3, 4)]
+    # Check: the CRAM gives back exactly the kept records
+    restored = list(restore_fastq(tmp_cram))
     if len(restored) != len(kept_records) or _digest(restored) != _digest(kept_records):
         raise RuntimeError(f"{sample_id}: CRAM gives back {len(restored)} reads, expected {len(kept_records)} "
                            "or different bases or qualities")

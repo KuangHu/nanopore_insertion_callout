@@ -60,6 +60,7 @@ class SliceFixture:
         pysam.index(str(tmp / "g.bam"))
         # another subread of ZMW "z", not in the genome BAM; element-only reads e0..e2
         self.fastq.insert(5, ("z", REF[20000:20060], quality(60, 99)))
+        self.fastq.insert(6, ("z", REF[21000:21070], quality(70, 98)))
         for k in range(3):
             self.fastq.append((f"e{k}", REF[30000 + k * 100:30080 + k * 100], quality(80, 50 + k)))
         with gzip.open(tmp / "r.fastq.gz", "wt") as handle:
@@ -82,8 +83,10 @@ class SliceFixture:
                           t / out, cap, bin_qualities)
 
     def restored(self, out="out"):
-        text = subprocess.run(["samtools", "fastq", str(self.tmp / out / "S.evidence.cram")], capture_output=True,
-                              text=True, check=True).stdout.split("\n")
+        fastq = self.tmp / "restored.fastq"
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "slice_to_fastq.py"), str(self.tmp / out / "S.evidence.cram"),
+                        str(fastq)], check=True, capture_output=True)
+        text = fastq.read_text().split("\n")
         return sorted((text[i][1:].split()[0], text[i + 1], text[i + 3]) for i in range(0, len(text) - 3, 4))
 
 
@@ -103,8 +106,8 @@ class TestEvidenceSlice(unittest.TestCase):
             vcf_kept = (Path(tmp) / "out" / "S.sniffles.vcf.gz").exists()
         # w1-w4 and z (both subreads) in a window, j1 a junction read, e0-e2 element reads; not far, not u
         self.assertEqual(restored, sorted(r for r in fx.fastq if r[0] not in ("far", "u")))
-        self.assertEqual(info["n_records_kept"], 10)
-        self.assertEqual((info["preset"], info["n_reads"], info["read_n50"]), ("map-ont", 12, 100))
+        self.assertEqual(info["n_records_kept"], 11)
+        self.assertEqual((info["preset"], info["n_reads"], info["read_n50"]), ("map-ont", 13, 100))
         self.assertTrue(vcf_kept)
 
     def test_cap_keeps_junction_reads_and_at_most_cap_others(self):
