@@ -57,5 +57,54 @@ class TestTandemFlag(unittest.TestCase):
         self.assertIsNone(flags["dup"]["tandem_confounded"])
 
 
+
+INNER = seq(600)                            # a part of the element with many copies in the genome
+SPACER = [seq(1400) for _ in range(150)]
+MANY = "".join(s + INNER for s in SPACER)   # 150 copies of INNER, one every 2 kb
+
+
+class TestRecordIdsDoNotChangeResults(unittest.TestCase):
+    """minimap2 breaks ties by the query name, and record IDs are random."""
+
+    def test_local_copy_of_a_many_copy_part_is_found_whatever_the_id(self):
+        element = seq(1000) + INNER + seq(400)
+        site = 75 * 2000                    # right after the 75th copy of INNER
+        fractions = set()
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = Path(tmp) / "ref.fa"
+            reference.write_text(f">chr1\n{MANY}\n")
+            formatter = ISFormatter(output_dir=tmp, threads=1)
+            for name in ("a", "b", "c", "d", "e", "f"):
+                records = [record(name, element, site)]
+                formatter._flag_tandem(records, reference, Path(tmp))
+                fractions.add(records[0]["circle_evidence"]["local_copy_fraction"])
+        self.assertEqual(len(fractions), 1, fractions)
+        self.assertAlmostEqual(fractions.pop(), 0.3, delta=0.02)
+
+    def test_copies_are_grouped_the_same_whatever_the_ids(self):
+        element, other = seq(800), seq(800)
+
+        def grouped(names):
+            records = []
+            for i, name in enumerate(names):
+                records.append({
+                    "is_id": name, "element_group": name, "n_copies": 1, "evidence": "none",
+                    "is_element": {"sequence": other if i == 0 else element, "contig": "chr1",
+                                   "start": 5000 * i, "end": 5000 * i},
+                    "circle_evidence": {"n_tail_head_reads": i % 3, "n_tail_head_clipped_reads": 0,
+                                        "n_multipass_circle_reads": 0, "n_genome_head_reads": 1,
+                                        "n_tail_genome_reads": 1, "tail_head_read_ids": [],
+                                        "multipass_read_ids": [], "example_th_read_id": f"read{i}"}})
+            with tempfile.TemporaryDirectory() as tmp:
+                ISFormatter(output_dir=tmp, threads=1)._group_copies(records, Path(tmp), 0.93)
+            return [(r["n_copies"], r["circle_evidence"]["n_tail_head_reads"],
+                     r["circle_evidence"]["example_th_read_id"]) for r in records]
+
+        first = grouped([f"id{i:03d}" for i in range(61)])
+        self.assertEqual(first[0][0], 1)
+        self.assertEqual({row[0] for row in first[1:]}, {60})
+        self.assertEqual(first, grouped([f"x{(7919 * i) % 1000:03d}" for i in range(61)]))
+
+
 if __name__ == "__main__":
     unittest.main()

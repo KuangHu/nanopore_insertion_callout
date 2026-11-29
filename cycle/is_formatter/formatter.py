@@ -578,16 +578,25 @@ class ISFormatter:
         whose sequences match at ``min_identity`` over COPY_MIN_COVERAGE of
         both are one element: each gets the summed counts, the number of
         copies, the group name and evidence_level "element".
+
+        The records go to minimap2 under names set by their sites, not their
+        random IDs, and every hit is reported (-N above the number of records):
+        minimap2 breaks ties by the query name, so a capped hit list could
+        group the copies of a many-copy element differently on every run.
         """
-        sequences = {r["is_id"]: r["is_element"]["sequence"] for r in records if r["is_element"]["sequence"]}
+        by_site = sorted((r for r in records if r["is_element"]["sequence"]),
+                         key=lambda r: (r["is_element"]["contig"], r["is_element"]["start"],
+                                        r["is_element"]["end"], r["is_element"]["sequence"]))
+        sequences = {f"r{i:06d}": r["is_element"]["sequence"] for i, r in enumerate(by_site)}
+        is_id = {f"r{i:06d}": r["is_id"] for i, r in enumerate(by_site)}
         if len(sequences) < 2:
             return
         fasta = work_dir / "records.fa"
         fasta.write_text("".join(f">{name}\n{seq}\n" for name, seq in sequences.items()))
         try:
             result = subprocess.run(
-                ["minimap2", "-c", "-X", "-x", "map-ont", "-N", "50", "-p", "0.1", "-t", str(self.threads),
-                 str(fasta), str(fasta)],
+                ["minimap2", "-c", "-X", "-x", "map-ont", "-N", str(len(sequences)), "-p", "0.1",
+                 "-t", str(self.threads), str(fasta), str(fasta)],
                 capture_output=True, text=True, timeout=self.assembly_timeout * 10,
             )
         except subprocess.TimeoutExpired:
@@ -613,9 +622,8 @@ class ISFormatter:
                 group[max(a, b)] = min(a, b)
 
         members: dict[str, list[dict]] = {}
-        for record in records:
-            if record["is_id"] in group:
-                members.setdefault(root(record["is_id"]), []).append(record)
+        for name, record in zip(sequences, by_site):
+            members.setdefault(is_id[root(name)], []).append(record)
         for name, copies in members.items():
             if len(copies) < 2:
                 continue
@@ -646,6 +654,12 @@ class ISFormatter:
         ``tandem_confounded`` True in its circle evidence, and so do the other
         copies its counts are shared with. Counts are kept; the flag is None
         when there is no reference or the alignment failed.
+
+        Each record is aligned only to the reference around its own site. Against
+        the whole genome, a part of the record with more copies than minimap2
+        reports (-N) loses hits by a tie-break seeded with the query name, so the
+        copy beside the site could be dropped or kept depending on the record's
+        random ID.
         """
         sequences = {r["is_id"]: r["is_element"]["sequence"] for r in records if r["is_element"]["sequence"]}
         for record in records:
@@ -653,37 +667,44 @@ class ISFormatter:
             record["circle_evidence"]["local_copy_fraction"] = None
         if not sequences or not reference or not Path(reference).exists():
             return
-        fasta = work_dir / "records_vs_reference.fa"
-        fasta.write_text("".join(f">{name}\n{seq}\n" for name, seq in sequences.items()))
-        try:
-            result = subprocess.run(
-                ["minimap2", "-c", "-x", "asm20", "-N", "50", "-p", "0.3", "-t", str(self.threads),
-                 str(reference), str(fasta)],
-                capture_output=True, text=True, timeout=self.assembly_timeout * 10,
-            )
-        except subprocess.TimeoutExpired:
-            logger.warning("Local copy search timed out; tandem flag left unset")
-            return
-        if result.returncode != 0:
-            logger.warning(f"Local copy search failed; tandem flag left unset: {result.stderr[:200]}")
-            return
-        site = {r["is_id"]: (r["is_element"]["contig"], r["is_element"]["start"]) for r in records}
-        spans: dict[str, list[tuple[int, int]]] = {}
-        for line in result.stdout.splitlines():
-            f = line.split("\t")
-            contig, pos = site[f[0]]
-            if f[5] == contig and min(abs(int(f[7]) - pos), abs(int(f[8]) - pos)) <= LOCAL_COPY_WINDOW:
-                spans.setdefault(f[0], []).append((int(f[2]), int(f[3])))
+        genome = pysam.FastaFile(str(reference))
+        lengths = dict(zip(genome.references, genome.lengths))
+        query_fa, target_fa = work_dir / "local_copy_record.fa", work_dir / "local_copy_site.fa"
         confounded_groups = set()
         for record in records:
             name = record["is_id"]
             if name not in sequences:
                 continue
+            sequence, contig, pos = sequences[name], record["is_element"]["contig"], record["is_element"]["start"]
+            # an alignment ending within the window of the site spans at most about one record
+            # length (more with indels), so twice the length on each side holds all of them
+            reach = 2 * len(sequence) + LOCAL_COPY_WINDOW
+            offset, stop = max(0, pos - reach), min(lengths.get(contig, 0), pos + reach)
+            spans = []
+            if stop > offset:
+                query_fa.write_text(f">record\n{sequence}\n")
+                target_fa.write_text(f">site\n{genome.fetch(contig, offset, stop)}\n")
+                try:
+                    result = subprocess.run(
+                        ["minimap2", "-c", "-x", "asm20", "-N", "50", "-p", "0.3", "-t", "1",
+                         str(target_fa), str(query_fa)],
+                        capture_output=True, text=True, timeout=self.assembly_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    logger.warning(f"Local copy search timed out for {name}; tandem flag left unset")
+                    continue
+                if result.returncode != 0:
+                    logger.warning(f"Local copy search failed for {name}; tandem flag left unset: {result.stderr[:200]}")
+                    continue
+                for line in result.stdout.splitlines():
+                    f = line.split("\t")
+                    if min(abs(offset + int(f[7]) - pos), abs(offset + int(f[8]) - pos)) <= LOCAL_COPY_WINDOW:
+                        spans.append((int(f[2]), int(f[3])))
             covered, end = 0, 0
-            for start, stop in sorted(spans.get(name, [])):
+            for start, stop in sorted(spans):
                 covered += max(0, stop - max(start, end))
                 end = max(end, stop)
-            fraction = covered / len(sequences[name])
+            fraction = covered / len(sequence)
             record["circle_evidence"]["local_copy_fraction"] = round(fraction, 3)
             record["circle_evidence"]["tandem_confounded"] = fraction >= LOCAL_COPY_MIN_COVERAGE
             if fraction >= LOCAL_COPY_MIN_COVERAGE:
