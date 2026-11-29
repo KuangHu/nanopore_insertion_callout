@@ -22,9 +22,12 @@ REQUEST_DELAY = 0.4
 
 # Kingfisher download settings
 DEFAULT_DOWNLOAD_DIR = "data/sra_downloads"
-# NCBI first: from a Lawrencium node, ENA FTP refused or reset connections at 20 concurrent runs
-# (pilot 2026-11-28, 0 of 99 complete) and has no FASTQ for some ERR runs; ENA is the last resort.
-DEFAULT_DOWNLOAD_METHODS = ["prefetch", "aws-http", "ena-ftp"]
+# NCBI's AWS bucket first: 4 nodes x 20 runs at once over aws-http downloaded 200 of 200 runs
+# (2026-11-29), about 21 GB/h per run as on one node, the same .sra files prefetch gives (same size,
+# schema and qualities; no SRA Lite). prefetch next. ENA last: from a Lawrencium node, ENA FTP
+# refused or reset connections at 20 concurrent runs (pilot 2026-11-28, 0 of 99 complete) and has
+# no FASTQ for some ERR runs.
+DEFAULT_DOWNLOAD_METHODS = ["aws-http", "prefetch", "ena-ftp"]
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
 DEFAULT_EXTRACTION_THREADS = 8
