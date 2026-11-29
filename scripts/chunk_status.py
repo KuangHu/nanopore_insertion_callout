@@ -3,7 +3,7 @@
 
 Usage:
     python scripts/chunk_status.py --sample-list chunk.tsv --chunk-dir CHUNK --log chunk.log [--log ...] \
-        [--out CHUNK/sample_status.tsv]
+        [--out CHUNK/sample_status.tsv] [--first-step STEP] [--last-step STEP]
 
 The chunk directory holds the usual step directories (sra_downloads, alignments, sniffles_output,
 circle_output, is_formatter_output, partial_circle_output, evidence_slices). Step exit codes are
@@ -22,7 +22,9 @@ reference_mismatch when fewer than --min-mapping-rate of the sample's primary re
 reference (panel: median 0.92; the four samples under 0.05 were a metagenome, two runs labelled
 "bacterium" and a likely mislabelled run; PacBio RS runs sit at 0.08-0.45 because many ZMWs give
 only short unmappable subreads). The table is written to --out; the script exits 1 when any sample
-failed.
+failed. --first-step and --last-step check only the steps between them (STEPS order): a release-
+candidate run makes no evidence slices (--last-step partial), and a rerun from slices starts at the
+circle step (--first-step circle).
 """
 
 from __future__ import annotations
@@ -49,9 +51,9 @@ def rows(path: Path) -> list[dict]:
         return list(csv.DictReader(handle, delimiter="\t"))
 
 
-def sample_status(sid: str, chunk: Path, listed_failed: dict) -> tuple[str, str, str]:
-    """(status, failed step, reason) of one sample: the first step, in pipeline order, that listed
-    the sample as failed or left no output for it."""
+def sample_status(sid: str, chunk: Path, listed_failed: dict, steps: list[str] = STEPS) -> tuple[str, str, str]:
+    """(status, failed step, reason) of one sample: the first of ``steps``, in pipeline order, that
+    listed the sample as failed or left no output for it."""
     for listed in (chunk / "sra_downloads" / "excluded_samples.tsv", chunk / "alignments" / "excluded_samples.tsv"):
         reason = {r["sample_id"]: r["reason"] for r in rows(listed)}.get(sid)
         if reason:
@@ -85,6 +87,8 @@ def sample_status(sid: str, chunk: Path, listed_failed: dict) -> tuple[str, str,
         ("slice", lambda: not (chunk / "evidence_slices" / sid / "SLICE_OK").exists(), "no checked evidence slice"),
     ]
     for step, missing, reason in checks:
+        if step not in steps:
+            continue
         if sid in listed_failed.get(step, set()):
             return "failed", step, f"listed as failed by the {step} step"
         if missing():
@@ -99,7 +103,10 @@ def main() -> None:
     parser.add_argument("--log", action="append", default=[], help="chunk log(s) searched for memory kills")
     parser.add_argument("--out")
     parser.add_argument("--min-mapping-rate", type=float, default=0.05)
+    parser.add_argument("--first-step", choices=STEPS, default=STEPS[0])
+    parser.add_argument("--last-step", choices=STEPS, default=STEPS[-1])
     args = parser.parse_args()
+    steps = STEPS[STEPS.index(args.first_step):STEPS.index(args.last_step) + 1]
     chunk = Path(args.chunk_dir)
     samples = [r["srr_accession"] for r in rows(Path(args.sample_list))]
     listed_failed = {step: {r.get("sample_id") for r in rows(chunk / d / "failed_samples.tsv")} for step, d in STEP_DIRS.items()}
@@ -109,7 +116,7 @@ def main() -> None:
     rate = {r["sample_id"]: r.get("mapping_rate", "") for r in rows(chunk / "alignments" / "alignment_status.tsv")}
     table = []
     for sid in samples:
-        status, step, reason = sample_status(sid, chunk, listed_failed)
+        status, step, reason = sample_status(sid, chunk, listed_failed, steps)
         memory = status == "failed" and any(sid in line and MEMORY.search(line) for line in log_lines)
         low = rate.get(sid) not in (None, "") and float(rate[sid]) < args.min_mapping_rate
         table.append({"sample_id": sid, "status": status, "failed_step": step, "reason": reason,

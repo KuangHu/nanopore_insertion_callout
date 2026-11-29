@@ -47,6 +47,27 @@ class TestChunkStatus(unittest.TestCase):
         self.assertEqual((table["META"]["status"], table["META"]["reason"]), ("excluded", "metagenome"))
         self.assertEqual((table["DONE"]["flag"], table["NOREC"]["flag"]), ("", "reference_mismatch"))
 
+    def test_step_range(self):
+        """A run without evidence slices passes through the partial-circle step and fails at the slice;
+        a rerun from slices (no download, alignment or Sniffles output of its own) passes from circle on."""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp)
+            write(c / "samples.tsv", "srr_accession\nS\n")
+            write(c / "alignments/alignment_status.tsv", "sample_id\tstatus\tmapping_rate\nS\tok\t0.9\n")
+            write(c / "alignments/S.sorted.bam", "x")
+            write(c / "sniffles_output/S/S.table.txt", "UUID\n")
+            write(c / "circle_output/S/S_circle_summary.tsv", "is_uuid\n")
+
+            def gate(*options):
+                return subprocess.run([sys.executable, str(ROOT / "scripts/chunk_status.py"), "--sample-list", str(c / "samples.tsv"),
+                                       "--chunk-dir", str(c), *options], capture_output=True, text=True).returncode
+
+            self.assertEqual(gate(), 1)
+            self.assertEqual(gate("--last-step", "partial"), 0)
+            (c / "alignments/S.sorted.bam").unlink()
+            self.assertEqual(gate("--last-step", "partial"), 1)
+            self.assertEqual(gate("--first-step", "circle", "--last-step", "partial"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
