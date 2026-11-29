@@ -172,6 +172,7 @@ class NestingDetector:
 
         # 3. Parse PAF and detect nesting
         blocks_by_pair = {(names[q], names[t]): blocks for (q, t), blocks in self._parse_paf(paf_path).items()}
+        self._align_left_out_parts(blocks_by_pair, sequences)
         events = self._detect_nesting(blocks_by_pair, sequences)
 
         # 4. Write output
@@ -298,6 +299,60 @@ class NestingDetector:
         n_lines = sum(1 for _ in open(paf_path))
         logger.info("minimap2 produced %d alignments → %s", n_lines, paf_path.name)
         return paf_path
+
+    def _align_left_out_parts(
+        self,
+        blocks_by_pair: dict[tuple[str, str], list[AlignmentBlock]],
+        sequences: dict[str, dict],
+    ) -> None:
+        """Align the parts of a core's element that its alignment to a host left out, and add them.
+
+        minimap2 chains the two sides of an insertion shorter than its chaining bandwidth (1 kb
+        for asm10) into one chain, stops the alignment at the insertion and reports one side
+        only, so the insertion had no second block and was missed (every 500-900 bp insertion
+        in tests). Each part of the core's element of at least min_block_length that no block
+        covers is aligned to the host on its own (same preset, primary hit only); its blocks on
+        the strand of the pair's other blocks join them and merge into one nesting call.
+        """
+        parts_by_host: dict[str, list[tuple[tuple[str, str], str, int, int]]] = {}
+        for (q, t), blocks in blocks_by_pair.items():
+            if q not in sequences or t not in sequences or not blocks:
+                continue
+            core, host = (q, t) if sequences[q]["ext_length"] <= sequences[t]["ext_length"] else (t, q)
+            if sequences[host]["ext_length"] / sequences[core]["ext_length"] < self.min_length_ratio:
+                continue
+            covered = sorted((b.query_start, b.query_end) if q == core else (b.target_start, b.target_end) for b in blocks)
+            start = sequences[core]["up_pad_len"]
+            end = start + sequences[core]["is_length"]
+            position = start
+            for left, right in covered + [(end, end)]:
+                if min(left, end) - position >= self.min_block_length:
+                    parts_by_host.setdefault(host, []).append(((q, t), core, position, min(left, end)))
+                position = max(position, right)
+
+        host_fa = self.output_dir / "left_out_host.fa"
+        parts_fa = self.output_dir / "left_out_parts.fa"
+        parts_paf = self.output_dir / "left_out_parts.paf"
+        for host in sorted(parts_by_host):
+            parts = parts_by_host[host]
+            host_fa.write_text(f">host\n{sequences[host]['extended_seq']}\n")
+            parts_fa.write_text("".join(f">p{i}\n{sequences[core]['extended_seq'][a:b]}\n" for i, (_, core, a, b) in enumerate(parts)))
+            with open(parts_paf, "w") as out:
+                subprocess.run(["minimap2", "-x", self.mm2_preset, "-c", "--eqx", "--secondary=no", "-t", str(self.threads),
+                                str(host_fa), str(parts_fa)], stdout=out, stderr=subprocess.DEVNULL, check=True)
+            for (name, _), found in self._parse_paf(parts_paf).items():
+                (q, t), core, offset, _ = parts[int(name[1:])]
+                strands = {b.strand for b in blocks_by_pair[(q, t)]}
+                for b in found:
+                    if strands != {b.strand}:
+                        continue
+                    b.query_start += offset
+                    b.query_end += offset
+                    if q != core:  # the pair's blocks have the host as query
+                        b = AlignmentBlock(query_start=b.target_start, query_end=b.target_end, target_start=b.query_start,
+                                           target_end=b.query_end, strand=b.strand, residue_matches=b.residue_matches,
+                                           block_length=b.block_length)
+                    blocks_by_pair[(q, t)].append(b)
 
     def _parse_paf(
         self, paf_path: Path,
