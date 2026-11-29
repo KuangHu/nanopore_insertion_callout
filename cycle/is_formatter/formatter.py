@@ -238,11 +238,12 @@ class ISFormatter:
         return reads_by_uuid, confident, by_name
 
     def _assemble_reads(
-        self, fastq_path: Path, work_dir: Path,
+        self, fastq_path: Path, work_dir: Path, fallbacks: list[str],
     ) -> Optional[str]:
         """Run minimap2 overlap + miniasm + minipolish assembly pipeline.
 
-        Returns the longest contig sequence, or None on failure.
+        Returns the longest contig sequence, or None on failure. Each failure,
+        and an unpolished contig, is added to ``fallbacks``.
         """
         overlaps_paf = work_dir / "overlaps.paf"
         raw_gfa = work_dir / "raw.gfa"
@@ -263,17 +264,21 @@ class ISFormatter:
                 logger.debug(
                     f"minimap2 overlap failed: {result.stderr.decode().strip()}"
                 )
+                fallbacks.append("assembly: minimap2 overlap failed")
                 return None
             overlaps_paf.write_bytes(result.stdout)
         except subprocess.TimeoutExpired:
-            logger.warning(f"minimap2 overlap timed out for {fastq_path.name}")
+            logger.warning(f"minimap2 overlap timed out for {fastq_path}")
+            fallbacks.append(f"assembly: minimap2 overlap timed out after {self.assembly_timeout} s")
             return None
         except Exception as exc:
             logger.debug(f"minimap2 overlap error: {exc}")
+            fallbacks.append("assembly: minimap2 overlap error")
             return None
 
         if overlaps_paf.stat().st_size == 0:
             logger.debug("No overlaps found, skipping assembly")
+            fallbacks.append("assembly: no read overlaps")
             return None
 
         # 2. miniasm — assemble unitigs
@@ -287,17 +292,21 @@ class ISFormatter:
                 logger.debug(
                     f"miniasm failed: {result.stderr.decode().strip()}"
                 )
+                fallbacks.append("assembly: miniasm failed")
                 return None
             raw_gfa.write_bytes(result.stdout)
         except subprocess.TimeoutExpired:
-            logger.warning(f"miniasm timed out for {fastq_path.name}")
+            logger.warning(f"miniasm timed out for {fastq_path}")
+            fallbacks.append(f"assembly: miniasm timed out after {self.assembly_timeout} s")
             return None
         except Exception as exc:
             logger.debug(f"miniasm error: {exc}")
+            fallbacks.append("assembly: miniasm error")
             return None
 
         contig = self._parse_gfa_longest(raw_gfa)
         if contig is None:
+            fallbacks.append("assembly: miniasm gave no contig")
             return None
 
         # 3. minipolish — polish the assembly (optional)
@@ -320,15 +329,20 @@ class ISFormatter:
                     logger.debug(
                         "minipolish produced no contigs, using unpolished"
                     )
+                    fallbacks.append("assembly: minipolish gave no contig; unpolished contig used")
                 else:
                     logger.debug(
                         f"minipolish failed: {result.stderr.decode().strip()}, "
                         f"using unpolished contig"
                     )
+                    fallbacks.append("assembly: minipolish failed; unpolished contig used")
             except subprocess.TimeoutExpired:
-                logger.warning("minipolish timed out, using unpolished contig")
+                logger.warning(f"minipolish timed out for {fastq_path}, using unpolished contig")
+                fallbacks.append(f"assembly: minipolish timed out after {self.assembly_timeout * 2} s; "
+                                 "unpolished contig used")
             except Exception as exc:
                 logger.debug(f"minipolish error: {exc}, using unpolished")
+                fallbacks.append("assembly: minipolish error; unpolished contig used")
 
         return contig
 
@@ -382,7 +396,10 @@ class ISFormatter:
             )
             if result.returncode != 0:
                 return None
-        except (subprocess.TimeoutExpired, Exception):
+        except subprocess.TimeoutExpired:
+            logger.warning(f"minimap2 timed out locating the element in {contig_fa}")
+            return None
+        except Exception:
             return None
 
         # Parse SAM output
@@ -489,6 +506,7 @@ class ISFormatter:
         consensus_seq: str,
         work_dir: Path,
         flank_size: int,
+        fallbacks: list[str],
     ) -> Optional[tuple[str, str, str, str, str]]:
         """Extract IS + flanks from the longest read that holds the whole element.
 
@@ -500,7 +518,8 @@ class ISFormatter:
 
         Returns (is_sequence, upstream, downstream, method, read_id) or None; method is
         "polished_read", or "longest_read" when polishing was not possible, and
-        read_id names the read the sequence was taken from.
+        read_id names the read the sequence was taken from. Why polishing was
+        partial or not possible is added to ``fallbacks``.
         """
         backbone = None
         by_length = sorted(reads, key=lambda read: len(read[1]), reverse=True)
@@ -514,23 +533,30 @@ class ISFormatter:
             if complete:
                 break
         if backbone is None:
+            fallbacks.append(f"read: the element was found in none of the {min(len(reads), MAX_FALLBACK_READS)} "
+                             "longest reads")
             return None
 
         read_seq, (is_start, is_end, strand), read_id = backbone
         window = read_seq[max(0, is_start - POLISH_PAD):is_end + POLISH_PAD]
-        polished = self._polish(window, reads, work_dir)
+        polished = self._polish(window, reads, work_dir, fallbacks)
         if polished is not None:
             loc = self._locate_is_in_contig(polished, consensus_seq, work_dir)
             if loc is not None:
                 return (*self._element_and_flanks(polished, loc, flank_size), "polished_read", read_id)
+            fallbacks.append("polishing: element not found in the polished read; raw read used")
 
         return (*self._element_and_flanks(read_seq, (is_start, is_end, strand), flank_size), "longest_read", read_id)
 
     def _polish(
-        self, backbone: str, reads: list[tuple[str, str, str]], work_dir: Path,
+        self, backbone: str, reads: list[tuple[str, str, str]], work_dir: Path, fallbacks: list[str],
     ) -> Optional[str]:
-        """Polish a backbone sequence with racon. Returns None if no round succeeded."""
+        """Polish a backbone sequence with racon. Returns None if no round succeeded.
+
+        A round that fails ends polishing; it is added to ``fallbacks``.
+        """
         if len(reads) < self.min_reads:
+            fallbacks.append(f"polishing: {len(reads)} reads, fewer than {self.min_reads}; raw read used")
             return None
         reads_fq = work_dir / "polish_reads.fq"
         with open(reads_fq, "w") as fh:
@@ -539,14 +565,16 @@ class ISFormatter:
         target_fa = work_dir / "backbone.fa"
         overlaps = work_dir / "polish.paf"
         polished = None
-        for _ in range(POLISH_ROUNDS):
+        for round_ in range(1, POLISH_ROUNDS + 1):
             target_fa.write_text(f">polish_target\n{polished or backbone}\n")
+            kept_from = f"round {round_ - 1} kept" if polished else "raw read used"
             try:
                 mapped = subprocess.run(
                     ["minimap2", "-x", "map-ont", "-t", str(self.threads), str(target_fa), str(reads_fq)],
                     capture_output=True, timeout=self.assembly_timeout,
                 )
                 if mapped.returncode != 0:
+                    fallbacks.append(f"polishing: minimap2 failed in round {round_}; {kept_from}")
                     break
                 # Keep a read only where it follows the backbone to the end of one of the two:
                 # a read from another copy of the element leaves the backbone inside the flank.
@@ -562,10 +590,16 @@ class ISFormatter:
                     ["racon", "-u", "-t", str(self.threads), str(reads_fq), str(overlaps), str(target_fa)],
                     capture_output=True, timeout=self.assembly_timeout,
                 )
-            except (subprocess.TimeoutExpired, OSError):
+            except subprocess.TimeoutExpired:
+                logger.warning(f"polishing timed out in round {round_} in {work_dir}")
+                fallbacks.append(f"polishing: timed out after {self.assembly_timeout} s in round {round_}; {kept_from}")
+                break
+            except OSError:
+                fallbacks.append(f"polishing: could not run in round {round_}; {kept_from}")
                 break
             lines = result.stdout.decode().splitlines()
             if result.returncode != 0 or len(lines) < 2:
+                fallbacks.append(f"polishing: racon gave no sequence in round {round_}; {kept_from}")
                 break
             polished = "".join(lines[1:])
         return polished
@@ -601,9 +635,14 @@ class ISFormatter:
             )
         except subprocess.TimeoutExpired:
             logger.warning("Copy grouping timed out; records stay ungrouped")
+            for record in by_site:
+                record.setdefault("fallbacks", []).append(
+                    f"copy grouping: timed out after {self.assembly_timeout * 10} s; records ungrouped")
             return
         if result.returncode != 0:
             logger.warning(f"Copy grouping failed; records stay ungrouped: {result.stderr[:200]}")
+            for record in by_site:
+                record.setdefault("fallbacks", []).append("copy grouping: minimap2 failed; records ungrouped")
             return
 
         group = {name: name for name in sequences}
@@ -692,9 +731,12 @@ class ISFormatter:
                     )
                 except subprocess.TimeoutExpired:
                     logger.warning(f"Local copy search timed out for {name}; tandem flag left unset")
+                    record.setdefault("fallbacks", []).append(
+                        f"local copy search: timed out after {self.assembly_timeout} s; tandem flag unset")
                     continue
                 if result.returncode != 0:
                     logger.warning(f"Local copy search failed for {name}; tandem flag left unset: {result.stderr[:200]}")
+                    record.setdefault("fallbacks", []).append("local copy search: minimap2 failed; tandem flag unset")
                     continue
                 for line in result.stdout.splitlines():
                     f = line.split("\t")
@@ -888,15 +930,18 @@ class ISFormatter:
             downstream = ""
             assembly_method = "none"
             sequence_read_id = ""
+            fallbacks: list[str] = []
 
-            if len(reads) >= self.min_reads:
+            if len(reads) < self.min_reads:
+                fallbacks.append(f"assembly: {len(reads)} reads, fewer than {self.min_reads}")
+            else:
                 # Try assembly
                 fastq_path = is_work / "reads.fq"
                 with open(fastq_path, "w") as fh:
                     for read_id, seq, qual in reads:
                         fh.write(f"@{read_id}\n{seq}\n+\n{qual}\n")
 
-                contig = self._assemble_reads(fastq_path, is_work)
+                contig = self._assemble_reads(fastq_path, is_work, fallbacks)
                 if contig is not None:
                     loc = self._locate_is_in_contig(
                         contig, consensus_seq, is_work,
@@ -904,6 +949,8 @@ class ISFormatter:
                     if loc is not None:
                         is_seq, upstream, downstream = self._element_and_flanks(contig, loc, self.flank_size)
                         assembly_method = "assembly"
+                    else:
+                        fallbacks.append("assembly: element not found in the contig")
                         logger.debug(
                             f"  {uuid_prefix}: assembly OK, "
                             f"IS={len(is_seq)}bp, "
@@ -914,7 +961,7 @@ class ISFormatter:
             # Fallback: use longest read
             if assembly_method == "none":
                 fallback = self._fallback_flanks_from_longest_read(
-                    reads, consensus_seq, is_work, self.flank_size,
+                    reads, consensus_seq, is_work, self.flank_size, fallbacks,
                 )
                 if fallback is not None:
                     is_seq, upstream, downstream, assembly_method, sequence_read_id = fallback
@@ -929,6 +976,7 @@ class ISFormatter:
             if assembly_method == "none":
                 is_seq = consensus_seq
                 assembly_method = "called_consensus"
+                fallbacks.append("no read gave the element; called consensus used")
 
             if ambiguous:
                 upstream = downstream = ""
@@ -937,6 +985,8 @@ class ISFormatter:
                 sample_id, assembly_method, sequence_read_id, len(reads),
             )
             record["flank_status"] = "ambiguous" if ambiguous else "ok" if upstream and downstream else "missing"
+            # every step that failed or timed out, and what was used instead, in order
+            record["fallbacks"] = fallbacks
             records.append(record)
 
         self._group_copies(records, assembly_dir, COPY_MIN_IDENTITY.get(platform, COPY_MIN_IDENTITY["OXFORD_NANOPORE"]))
@@ -1110,7 +1160,7 @@ def _write_tsv(path: Path, records: list[dict]) -> None:
         "tail_head_read_ids", "sequence_read_id", "n_element_reads",
         "flank_status", "n_copies", "element_group", "evidence_level", "n_th_clipped_reads",
         "n_multipass_reads", "multipass_read_ids", "support_read_ids",
-        "tandem_confounded", "local_copy_fraction",
+        "tandem_confounded", "local_copy_fraction", "fallbacks",
     ]
 
     rows: list[dict] = []
@@ -1150,6 +1200,7 @@ def _write_tsv(path: Path, records: list[dict]) -> None:
             "support_read_ids": ",".join(rec["support_read_ids"]),
             "tandem_confounded": rec["circle_evidence"].get("tandem_confounded"),
             "local_copy_fraction": rec["circle_evidence"].get("local_copy_fraction"),
+            "fallbacks": "; ".join(rec["fallbacks"]),
         })
 
     with open(path, "w", newline="") as fh:

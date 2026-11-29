@@ -109,6 +109,15 @@ reads of a tandem look like tail-head and multi-pass circle reads, so these
 counts are kept but cannot be read as circle evidence. `local_copy_fraction`
 gives the share; both are null when no reference was available.
 
+### Fallbacks
+
+`fallbacks` lists, in order, every formatter step that failed or timed out for
+the record and what was used instead, e.g. `assembly: minimap2 overlap timed out
+after 900 s` followed by the polished read in `assembly_method`. An empty list
+means every step ran. Each assembly, polishing and alignment step has a fixed
+limit of 900 s (`DEFAULT_ASSEMBLY_TIMEOUT`), not one that depends on the node's
+load. The TSV gives the list joined by `; `.
+
 ## Cross-Batch Analysis Directories
 
 These live at the `IS_cycle/` root level. They can operate on one batch or
