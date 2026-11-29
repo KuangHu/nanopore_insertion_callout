@@ -119,6 +119,22 @@ class TestEvidenceSlice(unittest.TestCase):
         self.assertEqual(info["n_window_reads_kept"], 2)  # window 5000-18000 holds w1-w4 and z
         self.assertEqual(info["n_element_reads_kept"], 2)
 
+    def test_boundary_reads_are_capped_per_call_and_junction_reads_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            (Path(tmp) / "circle" / "S" / "S_circle_reads.tsv").write_text(
+                "read_id\tsample_id\tis_uuid\tjunction_type\nj1\tS\tc1\ttail_head\n"
+                "far\tS\tc1\tgenome_head\nu\tS\tc1\ttail_genome\n")
+            whole = fx.run()
+            all_names = {n for n, _, _ in fx.restored()}
+            capped = fx.run(cap=1, out="capped")
+            capped_names = {n for n, _, _ in fx.restored(out="capped")}
+        self.assertTrue({"j1", "far", "u"} <= all_names)
+        self.assertEqual((whole["n_junction_reads"], whole["n_boundary_reads"], whole["n_boundary_reads_kept"]), (1, 2, 2))
+        self.assertIn("j1", capped_names)
+        self.assertEqual(len(capped_names & {"far", "u"}), 1)
+        self.assertEqual(capped["n_boundary_reads_kept"], 1)
+
     def test_nanopore_qualities_are_binned_and_pacbio_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = SliceFixture(Path(tmp))

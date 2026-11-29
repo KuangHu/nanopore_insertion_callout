@@ -3,14 +3,15 @@
 Production reads and BAMs are deleted after a batch, so each sample keeps one CRAM from
 which every step after Sniffles can be rerun (``samtools fastq`` gives back the reads):
 
-  reads kept, always:  junction reads of the circle step (``*_circle_reads.tsv``: tail-head,
-                       genome-head, tail-genome), multi-pass reads, partial-circle reads, and
-                       the supporting reads of every call (Sniffles RNAMES, split-read calls)
-  reads kept, capped:  reads aligned within FLANK bp of an INS, DUP or BND call (both
-                       breakend ends), and other reads mapped to an element (circle baits,
-                       partial-circle references; they can sit on resident copies far from
-                       any call): at most ``cap`` per window and per element, picked by a hash
-                       of the read name (all of them when ``cap`` is None)
+  reads kept, always:  junction reads: tail-head (clipped included) and multi-pass reads of
+                       the circle step, and partial-circle reads
+  reads kept, capped:  boundary reads of each call (genome-head and tail-genome reads of the
+                       circle step, its support reads, Sniffles RNAMES), reads aligned within
+                       FLANK bp of an INS, DUP or BND call (both breakend ends), and other
+                       reads mapped to an element (circle baits, partial-circle references;
+                       they can sit on resident copies far from any call): at most ``cap`` per
+                       call, per window and per element, picked by a hash of the read name
+                       (all of them when ``cap`` is None)
 
   <sample>.evidence.cram       genome alignments of the kept reads (primary, supplementary),
                                plus unmapped records for kept reads with no genome alignment
@@ -103,30 +104,41 @@ def _capped(groups: dict, cap: int | None, always: set[str]) -> set[str]:
     return kept
 
 
-def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None, partial_dir: Path | None) -> set[str]:
-    """Every read the circle, partial-circle and calling steps name as evidence."""
-    names: set[str] = set()
+JUNCTION_TYPES = {"tail_head", "tail_head_clipped", "multipass_circle"}
+
+
+def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None,
+                   partial_dir: Path | None) -> tuple[set[str], dict[str, list[str]]]:
+    """The reads the circle, partial-circle and calling steps name as evidence: junction reads
+    (kept always), and boundary reads per call (kept up to the cap)."""
+    always: set[str] = set()
+    boundary: dict[str, list[str]] = defaultdict(list)
     if table and Path(table).exists():
         with open(table) as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
-                names.update(n for n in (row.get("Rnames") or "").split(",") if n)
+                boundary[row.get("UUID", "")].extend(n for n in (row.get("Rnames") or "").split(",") if n)
     if circle_dir:
         reads = Path(circle_dir) / f"{sample_id}_circle_reads.tsv"
         summary = Path(circle_dir) / f"{sample_id}_circle_summary.tsv"
         if reads.exists():
             with open(reads) as handle:
-                names.update(row["read_id"] for row in csv.DictReader(handle, delimiter="\t"))
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    if row["junction_type"] in JUNCTION_TYPES:
+                        always.add(row["read_id"])
+                    else:
+                        boundary[row["is_uuid"]].append(row["read_id"])
         if summary.exists():
             with open(summary) as handle:
                 for row in csv.DictReader(handle, delimiter="\t"):
-                    for key in ("tail_head_read_ids", "multipass_read_ids", "support_read_ids"):
-                        names.update(n for n in (row.get(key) or "").split(",") if n)
+                    for key in ("tail_head_read_ids", "multipass_read_ids"):
+                        always.update(n for n in (row.get(key) or "").split(",") if n)
+                    boundary[row["is_uuid"]].extend(n for n in (row.get("support_read_ids") or "").split(",") if n)
     if partial_dir:
         reads = Path(partial_dir) / f"{sample_id}_partial_circle_reads.tsv"
         if reads.exists():
             with open(reads) as handle:
-                names.update(row["read_name"] for row in csv.DictReader(handle, delimiter="\t"))
-    return names
+                always.update(row["read_name"] for row in csv.DictReader(handle, delimiter="\t"))
+    return always, boundary
 
 
 COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
@@ -168,7 +180,7 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     windows = call_windows(vcf, table)
-    always = junction_reads(sample_id, table, circle_dir, partial_dir)
+    always, by_call = junction_reads(sample_id, table, circle_dir, partial_dir)
 
     # Reads per call window, and the preset the genome alignment used
     by_window = defaultdict(list)
@@ -192,9 +204,10 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
                 for read in bam.fetch(until_eof=True):
                     if not read.is_unmapped:
                         by_element[read.reference_name].append(read.query_name)
+    boundary_kept = _capped(by_call, cap, always)
     window_kept = _capped(by_window, cap, always)
     element_kept = _capped(by_element, cap, always)
-    keep = always | window_kept | element_kept
+    keep = always | boundary_kept | window_kept | element_kept
 
     # FASTQ pass: the kept records, and read statistics of the whole run
     binned = bin_qualities and "map-ont" in preset
@@ -264,6 +277,8 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
         "preset": preset,
         "n_windows": sum(len(s) for s in windows.values()),
         "n_junction_reads": len(always),
+        "n_boundary_reads": len({n for names in by_call.values() for n in names} - always),
+        "n_boundary_reads_kept": len(boundary_kept),
         "n_window_reads": len({n for names in by_window.values() for n in names}),
         "n_window_reads_kept": len(window_kept),
         "n_element_reads": len({n for names in by_element.values() for n in names}),
