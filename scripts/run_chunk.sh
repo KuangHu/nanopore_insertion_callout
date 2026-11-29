@@ -9,8 +9,9 @@
 # on PATH.
 # Disk: the chunk reserves BYTES_PER_BASE (3.2) x its bases + CHUNK_FIXED_BYTES (5e9, references and
 # indexes) before its first download and waits while that does not fit. Temporary files (sort spills,
-# assembly and polishing) go to a per-job folder on node-local /local when it has LOCAL_MIN_FREE_GB
-# (100) free, else under the chunk; the folder is removed on exit, failure included. Every
+# assembly and polishing) go to a per-chunk folder in the job's node-local temporary folder ($TMPDIR,
+# which Slurm puts on /local) when it has LOCAL_MIN_FREE_GB (100) free and the folder can be made,
+# else under the chunk; the folder is removed on exit, failure included. Every
 # DISK_SAMPLE_SEC (600) the chunk's use by category goes to disk_usage.tsv. At the end the reference
 # genomes and indexes are removed (resolve_status.tsv stays), and the reservation is given back,
 # keeping a claim for what stays on scratch.
@@ -39,22 +40,26 @@ mkdir -p "$OUT"; cd "$OUT"
 LOG=$OUT/chunk.log
 NAME=$(basename "$OUT")
 
-# Folders on /local left by this user's killed jobs (cycle_<job id>_...): removed when their job is
-# no longer in the queue; nothing is removed when squeue cannot be asked
+# Job temporary folders on /local (/local/job<id>, behind each job's /tmp) left by this user's killed
+# jobs: emptied when their job is no longer in the queue (the folder itself belongs to /local, which
+# only root may change); nothing is touched when squeue cannot be asked
 if queued=$(squeue -h -u "$USER" -o %A 2>/dev/null); then
-  for stale in /local/cycle_*; do
+  for stale in /local/job*; do
     [ -d "$stale" ] && [ -O "$stale" ] || continue
-    job=${stale#/local/cycle_}; job=${job%%_*}
-    [ "$job" = "${SLURM_JOB_ID:-$$}" ] && continue
-    grep -qx "$job" <<< "$queued" || { echo "removing $stale (job $job no longer queued)"; rm -rf "$stale"; }
+    job=${stale#/local/job}
+    [ "$job" = "${SLURM_JOB_ID:-}" ] && continue
+    grep -qx "$job" <<< "$queued" || { echo "emptying $stale (job $job no longer queued)"; find "$stale" -mindepth 1 -delete 2>/dev/null; }
   done
 fi
 
-# Node-local temporary folder, removed on any exit
-free_gb=$(df -BG --output=avail /local 2>/dev/null | tail -1 | tr -dc 0-9)
+# Node-local temporary folder, removed on any exit; under the chunk when /local is short or refuses
+base=${TMPDIR:-/tmp}
+free_gb=$(df -BG --output=avail "$base" 2>/dev/null | tail -1 | tr -dc 0-9)
+CYCLE_TMP=""
 if [ -n "$free_gb" ] && [ "$free_gb" -ge "${LOCAL_MIN_FREE_GB:-100}" ]; then
-  CYCLE_TMP=$(mktemp -d "/local/cycle_${SLURM_JOB_ID:-$$}_${NAME}_XXXX")
-else
+  CYCLE_TMP=$(mktemp -d "$base/cycle_${NAME}_XXXX" 2>/dev/null)
+fi
+if [ -z "$CYCLE_TMP" ]; then
   mkdir -p "$OUT/tmp"; CYCLE_TMP=$(mktemp -d "$OUT/tmp/job_XXXX")
 fi
 export CYCLE_TMP TMPDIR=$CYCLE_TMP
