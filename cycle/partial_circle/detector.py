@@ -20,7 +20,7 @@ from typing import Optional
 
 import pysam
 
-from ..preprocess.aligner import longest_per_zmw
+from ..preprocess.aligner import one_read_per_zmw
 from ..processes import run_checked_pipe
 from ..utils import sort_temp
 
@@ -527,15 +527,15 @@ class PartialCircleDetector:
         )
 
         # 2. Map reads with minimap2 (name-sorted BAM). PacBio subreads of one ZMW are passes over
-        # one molecule under one name: only the longest is mapped, as in the genome alignment of CLR runs.
+        # one molecule under one name: only the median-length one is mapped, as in the genome alignment of CLR runs.
         bam_path = sample_dir / f"{sample_id}.partial.nsorted.bam"
         reads = fastq_path
         if platform == "PACBIO_SMRT":
-            longest = sample_dir / f".{sample_id}.longest_subread.fastq"
-            n_in, n_out = longest_per_zmw(fastq_path, longest)
+            chosen = sample_dir / f".{sample_id}.one_per_zmw.fastq"
+            n_in, n_out = one_read_per_zmw(fastq_path, chosen)
             if n_out < n_in:
-                reads = longest
-                logger.info(f"{sample_id}: mapping the longest subread of each ZMW, {n_out}/{n_in} reads")
+                reads = chosen
+                logger.info(f"{sample_id}: mapping the median-length subread of each ZMW, {n_out}/{n_in} reads")
         try:
             bam = self._map_reads(reads, ref_fasta, bam_path)
         finally:

@@ -64,18 +64,23 @@ def zmw_key(header: str) -> str:
     return words[0] if words else ""
 
 
-def longest_per_zmw(fastq: Path, out: Path) -> tuple[int, int]:
-    """Write the longest read of each ZMW to ``out`` (plain FASTQ), in file order; returns (reads in, reads out).
+def one_read_per_zmw(fastq: Path, out: Path) -> tuple[int, int]:
+    """Write the median-length read of each ZMW to ``out`` (plain FASTQ), in file order; returns (reads in, reads out).
 
     CLR runs hold several subreads per ZMW, passes over one molecule, which pile up as
-    separate reads at one site and split one insertion into several calls. The subreads of a
-    ZMW may lie anywhere in the file (a FASTQ given back from an evidence slice has them
-    apart), and of subreads of equal length the one whose bases have the lowest md5 is kept,
-    so the same reads give the same choice in any order. Nothing is written when no ZMW has
-    more than one read (reads out == reads in): use ``fastq`` itself then.
+    separate reads at one site and split one insertion into several calls. The subread at the
+    middle of the ZMW's length order is kept (the longer of the two middle ones for an even
+    count, so the longer of two subreads): the first and last subreads are partial passes and a
+    missed adapter makes one twice as long, while the median is a full pass when the ZMW has
+    any. On the CLR benchmark it gave the best element sequences and boundaries of the longest,
+    median and full-pass choices. The subreads of a ZMW may lie anywhere in the file (a FASTQ
+    given back from an evidence slice has them apart, and keeps every subread of a kept ZMW);
+    equal lengths are ordered by the md5 of the bases, so the same reads give the same choice
+    in any order. Nothing is written when no ZMW has more than one read (reads out == reads
+    in): use ``fastq`` itself then.
     """
     opener = gzip.open if str(fastq).endswith(".gz") else open
-    best: dict[str, tuple[int, bytes, int]] = {}  # ZMW -> (-length, md5 of bases, position) of its longest read
+    zmws: dict[str, list[tuple[int, bytes, int]]] = {}  # ZMW -> (length, md5 of bases, position) of its reads
     n_in = 0
     with opener(fastq, "rt") as handle:
         while header := handle.readline():
@@ -83,11 +88,8 @@ def longest_per_zmw(fastq: Path, out: Path) -> tuple[int, int]:
             handle.readline()
             handle.readline()
             n_in += 1
-            key = zmw_key(header)
-            rank = (-len(sequence), hashlib.md5(sequence.encode()).digest(), n_in)
-            if key not in best or rank < best[key]:
-                best[key] = rank
-    keep = {position for _, _, position in best.values()}
+            zmws.setdefault(zmw_key(header), []).append((len(sequence), hashlib.md5(sequence.encode()).digest(), n_in))
+    keep = {sorted(reads)[len(reads) // 2][2] for reads in zmws.values()}
     if len(keep) == n_in:
         return n_in, n_in
     pending = out.with_name(f".{out.name}.pending")
@@ -109,7 +111,7 @@ class Aligner:
     samples of the same organism), since an index keeps the k-mer settings of
     the preset it was built with. With no preset given, each sample gets one
     from its platform and read quality (``pick_preset``). CLR runs (map-pb) are
-    aligned with the longest subread of each ZMW only (``longest_per_zmw``). Alignment pipes
+    aligned with the median-length subread of each ZMW only (``one_read_per_zmw``). Alignment pipes
     minimap2 directly into ``samtools sort`` with no intermediate SAM on disk.
     """
 
@@ -292,14 +294,14 @@ class Aligner:
             preset = self.preset or pick_preset(fastq, entry.get("platform", ""))
             self.index(ref, preset)
 
-            # CLR: one read per ZMW, the longest subread
+            # CLR: one read per ZMW, the median-length subread
             reads = fastq
             if preset == "map-pb":
-                longest = self.output_dir / f"{sid}.longest_subread.fastq"
-                n_in, n_out = longest_per_zmw(fastq, longest)
+                chosen = self.output_dir / f"{sid}.one_per_zmw.fastq"
+                n_in, n_out = one_read_per_zmw(fastq, chosen)
                 if n_out < n_in:
-                    reads = longest
-                logger.info(f"{sid}: kept the longest subread of each ZMW, {n_out}/{n_in} reads")
+                    reads = chosen
+                logger.info(f"{sid}: kept the median-length subread of each ZMW, {n_out}/{n_in} reads")
             try:
                 bam = self.align(reads, ref, sample_id=sid, preset=preset)
             finally:

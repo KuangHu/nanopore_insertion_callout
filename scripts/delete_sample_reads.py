@@ -76,7 +76,7 @@ def main() -> None:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             targets = sorted(Path(args.fastq_dir).glob(f"{sample}[._]*")) + \
                 [p for p in Path(args.fastq_dir).glob(f"{sample}") if p.is_dir()]
-            for directory, pattern in ((args.align_dir, f"{sample}.sorted.bam*"), (args.align_dir, f"{sample}.longest_subread*"),
+            for directory, pattern in ((args.align_dir, f"{sample}.sorted.bam*"), (args.align_dir, f"{sample}.one_per_zmw*"),
                                        (Path(args.circle_dir) / sample, f"{sample}.circle.sorted.bam*"),
                                        (Path(args.partial_dir) / sample, f"{sample}.partial.nsorted.bam*")):
                 targets += sorted(Path(directory).glob(pattern))
