@@ -465,6 +465,17 @@ class TestMultipassCircleReads(unittest.TestCase):
         reads, _ = self._run("", self.element[200:500], aligned=(800, 1200))
         self.assertEqual(reads[0]["junction_type"], "tail_head_clipped")
 
+    def test_identical_copies_do_not_make_the_call_depend_on_read_order(self):
+        """Copies of one element give identical baits. A read's clip must be found on its own bait
+        whatever its place among the junction reads (which changes with the reads in the input)."""
+        from pathlib import Path
+        baits = Path(self.tmp.name) / "copies_bait.fa"
+        baits.write_text("".join(f">is{c}__th__j1000\n{self.element * 2}\n" for c in range(12)))
+        clip = self.element[900:1000] + self.element[:300]
+        for own in ("is0__th__j1000", "is7__th__j1000"):
+            found = self.finder._multipass_reads([(index, own, [clip]) for index in range(60)], baits)
+            self.assertEqual(found, list(range(60)), own)
+
 
 if __name__ == "__main__":
     unittest.main()

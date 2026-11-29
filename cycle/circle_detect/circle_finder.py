@@ -517,34 +517,47 @@ class CircleFinder:
 
         A clipped end counts when alignments to its own ``[IS][IS]`` bait, in the bait's
         direction, cover MULTIPASS_MIN_CLIP_COVERAGE of it. The bait holds the element
-        twice, so an end that goes round once more is covered whole.
+        twice, so an end that goes round once more is covered whole. Clips are aligned to
+        their own bait alone: copies of one element give identical baits, and among those
+        minimap2 reports the own one or not by a hash of the query name, which would make
+        the call depend on the read's place among the junction reads.
         """
-        queries = bait_path.with_name(f".{bait_path.stem}.clips.fa")
-        queries.write_text("".join(
-            f">{index}_{k}\n{clip}\n" for index, _, clips in candidates for k, clip in enumerate(clips)
-        ))
-        result = subprocess.run(
-            ["minimap2", "-c", "-x", "map-ont", "-t", str(self.threads), str(bait_path), str(queries)],
-            capture_output=True, text=True, check=True,
-        )
-        queries.unlink()
-        spans: dict[tuple[str, str], list[tuple[int, int]]] = {}  # (clip, bait) -> query spans
-        for line in result.stdout.splitlines():
-            fields = line.split("\t")
-            if fields[4] == "+":
-                spans.setdefault((fields[0], fields[5]), []).append((int(fields[2]), int(fields[3])))
-        found = []
+        by_bait: dict[str, list[tuple[int, list[str]]]] = {}
         for index, bait, clips in candidates:
-            for k, clip in enumerate(clips):
-                covered, end = 0, 0
-                for start, stop in sorted(spans.get((f"{index}_{k}", bait), [])):
-                    covered += max(0, stop - max(start, end))
-                    end = max(end, stop)
-                if covered < MULTIPASS_MIN_CLIP_COVERAGE * len(clip):
-                    break
-            else:
-                found.append(index)
-        return found
+            by_bait.setdefault(bait, []).append((index, clips))
+        target = bait_path.with_name(f".{bait_path.stem}.own_bait.fa")
+        queries = bait_path.with_name(f".{bait_path.stem}.clips.fa")
+        found = []
+        with pysam.FastxFile(str(bait_path)) as baits:
+            for bait in baits:
+                if bait.name not in by_bait:
+                    continue
+                target.write_text(f">{bait.name}\n{bait.sequence}\n")
+                queries.write_text("".join(
+                    f">{index}_{k}\n{clip}\n" for index, clips in by_bait[bait.name] for k, clip in enumerate(clips)
+                ))
+                result = subprocess.run(
+                    ["minimap2", "-c", "-x", "map-ont", "-t", str(self.threads), str(target), str(queries)],
+                    capture_output=True, text=True, check=True,
+                )
+                spans: dict[str, list[tuple[int, int]]] = {}  # clip -> query spans
+                for line in result.stdout.splitlines():
+                    fields = line.split("\t")
+                    if fields[4] == "+":
+                        spans.setdefault(fields[0], []).append((int(fields[2]), int(fields[3])))
+                for index, clips in by_bait[bait.name]:
+                    for k, clip in enumerate(clips):
+                        covered, end = 0, 0
+                        for start, stop in sorted(spans.get(f"{index}_{k}", [])):
+                            covered += max(0, stop - max(start, end))
+                            end = max(end, stop)
+                        if covered < MULTIPASS_MIN_CLIP_COVERAGE * len(clip):
+                            break
+                    else:
+                        found.append(index)
+        target.unlink(missing_ok=True)
+        queries.unlink(missing_ok=True)
+        return sorted(found)
 
     @staticmethod
     def _query_pos(cigar, ref_start, ref_pos):
