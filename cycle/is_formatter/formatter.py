@@ -23,6 +23,8 @@ from typing import Optional
 
 import pysam
 
+from ..preprocess.config import DEFAULT_MINIMAP2_PRESET
+
 from .config import (
     DEFAULT_ASSEMBLY_TIMEOUT,
     DEFAULT_FLANK_SIZE,
@@ -509,7 +511,8 @@ class ISFormatter:
         work_dir: Path,
         flank_size: int,
         fallbacks: list[str],
-    ) -> Optional[tuple[str, str, str, str, str]]:
+        preset: str,
+    ) -> Optional[tuple[str, str, str, str, str, int]]:
         """Extract IS + flanks from the longest read that holds the whole element.
 
         Reads are tried longest first, because the longest read may end inside
@@ -518,10 +521,11 @@ class ISFormatter:
         That read is then polished with the other reads, since a single raw
         read carries its own sequencing errors.
 
-        Returns (is_sequence, upstream, downstream, method, read_id) or None; method is
-        "polished_read", or "longest_read" when polishing was not possible, and
-        read_id names the read the sequence was taken from. Why polishing was
-        partial or not possible is added to ``fallbacks``.
+        Returns (is_sequence, upstream, downstream, method, read_id, n_polishing_reads) or
+        None; method is "polished_read", or "longest_read" (the raw read) when polishing was
+        not possible, read_id names the read the sequence was taken from, and
+        n_polishing_reads counts the other reads that polished it (0 for a raw read). Why
+        polishing was partial or not possible is added to ``fallbacks``.
         """
         backbone = None
         by_length = sorted(reads, key=lambda read: len(read[1]), reverse=True)
@@ -541,38 +545,42 @@ class ISFormatter:
 
         read_seq, (is_start, is_end, strand), read_id = backbone
         window = read_seq[max(0, is_start - POLISH_PAD):is_end + POLISH_PAD]
-        polished = self._polish(window, reads, work_dir, fallbacks)
+        polished, n_polishing = self._polish(window, read_id, reads, work_dir, fallbacks, preset)
         if polished is not None:
             loc = self._locate_is_in_contig(polished, consensus_seq, work_dir)
             if loc is not None:
-                return (*self._element_and_flanks(polished, loc, flank_size), "polished_read", read_id)
+                return (*self._element_and_flanks(polished, loc, flank_size), "polished_read", read_id, n_polishing)
             fallbacks.append("polishing: element not found in the polished read; raw read used")
 
-        return (*self._element_and_flanks(read_seq, (is_start, is_end, strand), flank_size), "longest_read", read_id)
+        return (*self._element_and_flanks(read_seq, (is_start, is_end, strand), flank_size), "longest_read", read_id, 0)
 
     def _polish(
-        self, backbone: str, reads: list[tuple[str, str, str]], work_dir: Path, fallbacks: list[str],
-    ) -> Optional[str]:
-        """Polish a backbone sequence with racon. Returns None if no round succeeded.
+        self, backbone: str, backbone_id: str, reads: list[tuple[str, str, str]], work_dir: Path,
+        fallbacks: list[str], preset: str,
+    ) -> tuple[Optional[str], int]:
+        """Polish a backbone sequence with racon, the reads aligned with the sample's minimap2 preset.
 
-        A round that fails ends polishing; it is added to ``fallbacks``.
+        Returns the polished sequence, or None if no round succeeded, and the number of reads
+        other than the backbone read that passed the polishing filter in the first round. With
+        none, racon would only give the backbone back, so the raw read is used. A round that
+        fails ends polishing; it is added to ``fallbacks``.
         """
         if len(reads) < self.min_reads:
             fallbacks.append(f"polishing: {len(reads)} reads, fewer than {self.min_reads}; raw read used")
-            return None
+            return None, 0
         reads_fq = work_dir / "polish_reads.fq"
         with open(reads_fq, "w") as fh:
             for read_id, seq, qual in reads:
                 fh.write(f"@{read_id}\n{seq}\n+\n{qual}\n")
         target_fa = work_dir / "backbone.fa"
         overlaps = work_dir / "polish.paf"
-        polished = None
+        polished, n_polishing = None, 0
         for round_ in range(1, POLISH_ROUNDS + 1):
             target_fa.write_text(f">polish_target\n{polished or backbone}\n")
             kept_from = f"round {round_ - 1} kept" if polished else "raw read used"
             try:
                 mapped = subprocess.run(
-                    ["minimap2", "-x", "map-ont", "-t", str(self.threads), str(target_fa), str(reads_fq)],
+                    ["minimap2", "-x", preset, "-t", str(self.threads), str(target_fa), str(reads_fq)],
                     capture_output=True, timeout=self.assembly_timeout,
                 )
                 if mapped.returncode != 0:
@@ -588,6 +596,11 @@ class ISFormatter:
                     if min(q_left, t_start) <= MAX_OVERHANG and min(q_right, t_len - t_end) <= MAX_OVERHANG:
                         kept.append(line)
                 overlaps.write_text("\n".join(kept) + "\n")
+                if round_ == 1:
+                    n_polishing = len({line.split("\t")[0] for line in kept} - {backbone_id})
+                    if n_polishing == 0:
+                        fallbacks.append("polishing: no read besides the backbone passed the polishing filter; raw read used")
+                        return None, 0
                 result = subprocess.run(
                     ["racon", "-u", "-t", str(self.threads), str(reads_fq), str(overlaps), str(target_fa)],
                     capture_output=True, timeout=self.assembly_timeout,
@@ -604,7 +617,7 @@ class ISFormatter:
                 fallbacks.append(f"polishing: racon gave no sequence in round {round_}; {kept_from}")
                 break
             polished = "".join(lines[1:])
-        return polished
+        return polished, n_polishing
 
     def _group_copies(self, records: list[dict], work_dir: Path, min_identity: float) -> None:
         """Share circle evidence between the copies of one element in a sample.
@@ -836,6 +849,7 @@ class ISFormatter:
         sample_id: str,
         platform: str = "OXFORD_NANOPORE",
         reference: Optional[Path] = None,
+        preset: str = DEFAULT_MINIMAP2_PRESET,
     ) -> Optional[Path]:
         """Run IS formatting for one sample's circle detection output.
 
@@ -844,6 +858,7 @@ class ISFormatter:
                 (contains *_circle_summary.tsv and *.circle.sorted.bam).
             sample_id: Sample accession.
             reference: the sample's reference FASTA, to flag records beside their own copy.
+            preset: the minimap2 preset the sample's reads were aligned with; polishing uses it.
 
         Returns:
             Path to output directory containing JSON/TSV, or None on failure.
@@ -882,7 +897,7 @@ class ISFormatter:
 
         logger.info(
             f"Formatting {len(is_entries)} IS elements for {sample_id} "
-            f"using {len(bam_paths)} BAM(s)"
+            f"using {len(bam_paths)} BAM(s); polishing preset {preset}"
         )
 
         # 3. Set up output directory
@@ -935,6 +950,7 @@ class ISFormatter:
             downstream = ""
             assembly_method = "none"
             sequence_read_id = ""
+            n_polishing = 0
             fallbacks: list[str] = []
 
             if len(reads) < self.min_reads:
@@ -966,10 +982,10 @@ class ISFormatter:
             # Fallback: use longest read
             if assembly_method == "none":
                 fallback = self._fallback_flanks_from_longest_read(
-                    reads, consensus_seq, is_work, self.flank_size, fallbacks,
+                    reads, consensus_seq, is_work, self.flank_size, fallbacks, preset,
                 )
                 if fallback is not None:
-                    is_seq, upstream, downstream, assembly_method, sequence_read_id = fallback
+                    is_seq, upstream, downstream, assembly_method, sequence_read_id, n_polishing = fallback
                     logger.debug(
                         f"  {uuid_prefix}: fallback to {assembly_method}, "
                         f"IS={len(is_seq)}bp, "
@@ -993,6 +1009,8 @@ class ISFormatter:
             # every step that failed or timed out, and what was used instead, in order
             record["fallbacks"] = fallbacks
             record["element_read_ids"] = [read[0] for read in reads]
+            # reads other than the backbone read that polished it (0: not a polished read)
+            record["n_polishing_reads"] = n_polishing
             records.append(record)
 
         self._group_copies(records, assembly_dir, COPY_MIN_IDENTITY.get(platform, COPY_MIN_IDENTITY["OXFORD_NANOPORE"]))
@@ -1030,6 +1048,7 @@ class ISFormatter:
         parallel: int = 1,
         platforms: Optional[dict[str, str]] = None,
         references: Optional[dict[str, Path]] = None,
+        presets: Optional[dict[str, str]] = None,
     ) -> dict[str, Optional[Path]]:
         """Run IS formatting for all samples.
 
@@ -1067,6 +1086,7 @@ class ISFormatter:
                         sample_id=sample_id,
                         platform=(platforms or {}).get(sample_id, "OXFORD_NANOPORE"),
                         reference=(references or {}).get(sample_id),
+                        preset=(presets or {}).get(sample_id) or DEFAULT_MINIMAP2_PRESET,
                     )
                     results[sample_id] = out
                 except Exception as exc:
@@ -1094,6 +1114,7 @@ class ISFormatter:
                         threads=self.threads,
                         platform=(platforms or {}).get(sample_id, "OXFORD_NANOPORE"),
                         reference=(references or {}).get(sample_id),
+                        preset=(presets or {}).get(sample_id) or DEFAULT_MINIMAP2_PRESET,
                     )
                     futures[fut] = sample_id
 
@@ -1133,6 +1154,7 @@ def _run_formatter_worker(
     threads: int,
     platform: str,
     reference: Optional[Path] = None,
+    preset: str = DEFAULT_MINIMAP2_PRESET,
 ) -> Optional[Path]:
     """Standalone worker function for parallel IS formatting."""
     formatter = ISFormatter(
@@ -1149,6 +1171,7 @@ def _run_formatter_worker(
         sample_id=sample_id,
         platform=platform,
         reference=reference,
+        preset=preset,
     )
 
 
@@ -1163,7 +1186,7 @@ def _write_tsv(path: Path, records: list[dict]) -> None:
         "example_th_seq",
         "assembly_method",
         "evidence", "target_duplication", "junction_seq", "example_th_read_id",
-        "tail_head_read_ids", "sequence_read_id", "n_element_reads",
+        "tail_head_read_ids", "sequence_read_id", "n_element_reads", "n_polishing_reads",
         "flank_status", "n_copies", "element_group", "evidence_level", "n_th_clipped_reads",
         "n_multipass_reads", "multipass_read_ids", "support_read_ids",
         "tandem_confounded", "local_copy_fraction", "fallbacks",
@@ -1196,6 +1219,7 @@ def _write_tsv(path: Path, records: list[dict]) -> None:
             "tail_head_read_ids": ",".join(rec["circle_evidence"]["tail_head_read_ids"]),
             "sequence_read_id": rec["sequence_read_id"],
             "n_element_reads": rec["n_element_reads"],
+            "n_polishing_reads": rec.get("n_polishing_reads", 0),
             "flank_status": rec["flank_status"],
             "n_copies": rec["n_copies"],
             "element_group": rec["element_group"],

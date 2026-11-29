@@ -21,12 +21,14 @@ Example (Sniffles2-based):
 
 import argparse
 import logging
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pandas as pd
+import pysam
 from cycle.download_manager import SRADownloader
 from cycle.preprocess import ReferenceGenomeResolver, Aligner, ISReferenceBuilder, TldrRunner, SnifflesRunner
 from cycle.preprocess.aligner import pick_preset
@@ -717,11 +719,25 @@ def main():
             require_th_reads=args.require_th,
             threads=args.threads,
         )
+        # Polishing aligns reads with the preset of the sample's genome alignment, read from the
+        # minimap2 command line in the BAM header.
+        presets = {}
+        for sample_id, circle_dir in circle_results.items():
+            bam = Path(args.align_dir) / f"{sample_id}.sorted.bam"
+            if not circle_dir:
+                continue
+            if not bam.exists():
+                logger.warning(f"{sample_id}: no genome BAM in {args.align_dir}; polishing uses {DEFAULT_MINIMAP2_PRESET}")
+                continue
+            with pysam.AlignmentFile(str(bam)) as handle:
+                commands = [pg.get("CL", "") for pg in handle.header.to_dict().get("PG", []) if pg.get("PN") == "minimap2"]
+            presets[sample_id] = next((m.group(1) for cl in commands for m in [re.search(r"-x (\S+)", cl)] if m), "")
         format_results = formatter.run_batch(
             circle_results=circle_results,
             parallel=args.parallel,
             platforms=dict(zip(metadata["srr_accession"], metadata.get("platform", pd.Series(dtype=str)).fillna(""))),
             references=sample_refs,
+            presets=presets,
         )
 
         ok = sum(1 for v in format_results.values() if v)
