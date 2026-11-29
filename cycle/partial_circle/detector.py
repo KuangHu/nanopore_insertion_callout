@@ -20,6 +20,7 @@ from typing import Optional
 
 import pysam
 
+from ..preprocess.aligner import longest_per_zmw
 from ..processes import run_checked_pipe
 from ..utils import sort_temp
 
@@ -477,6 +478,7 @@ class PartialCircleDetector:
         is_records_path: Path,
         sample_id: str,
         fastq_path: Path,
+        platform: str = "",
     ) -> Optional[Path]:
         """Run partial circle detection for one sample.
 
@@ -485,6 +487,7 @@ class PartialCircleDetector:
                 IS element records with sequences.
             sample_id: Sample accession (e.g. SRR123456).
             fastq_path: Path to the sample's FASTQ file.
+            platform: The run's platform; PACBIO_SMRT runs are mapped with one read per ZMW.
 
         Returns:
             Path to the sample output directory, or ``None`` on failure.
@@ -523,9 +526,21 @@ class PartialCircleDetector:
             f"{sample_id}: {len(is_id_set)} IS elements, mapping reads..."
         )
 
-        # 2. Map reads with minimap2 (name-sorted BAM)
+        # 2. Map reads with minimap2 (name-sorted BAM). PacBio subreads of one ZMW are passes over
+        # one molecule under one name: only the longest is mapped, as in the genome alignment of CLR runs.
         bam_path = sample_dir / f"{sample_id}.partial.nsorted.bam"
-        bam = self._map_reads(fastq_path, ref_fasta, bam_path)
+        reads = fastq_path
+        if platform == "PACBIO_SMRT":
+            longest = sample_dir / f".{sample_id}.longest_subread.fastq"
+            n_in, n_out = longest_per_zmw(fastq_path, longest)
+            if n_out < n_in:
+                reads = longest
+                logger.info(f"{sample_id}: mapping the longest subread of each ZMW, {n_out}/{n_in} reads")
+        try:
+            bam = self._map_reads(reads, ref_fasta, bam_path)
+        finally:
+            if reads != fastq_path:
+                reads.unlink(missing_ok=True)
         if bam is None:
             logger.warning(f"Mapping failed for {sample_id}, skipping")
             return None

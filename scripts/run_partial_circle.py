@@ -87,6 +87,11 @@ def main():
         default=8,
         help="Minimap2/samtools threads (default: 8)",
     )
+    parser.add_argument(
+        "--platform",
+        default="",
+        help="Run platform from the metadata; PACBIO_SMRT runs are mapped with one read per ZMW",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -96,7 +101,7 @@ def main():
 
     parameters = {key: getattr(args, key) for key in (
         "min_overlap", "min_circle_size", "max_circle_fraction",
-        "breakpoint_tolerance", "min_supporting_reads", "threads",
+        "breakpoint_tolerance", "min_supporting_reads", "threads", "platform",
     )}
     signature = input_signature(args.is_records, args.fastq, parameters)
     sample_dir = Path(args.output_dir) / args.sample_id
@@ -124,6 +129,7 @@ def main():
         is_records_path=Path(args.is_records),
         sample_id=args.sample_id,
         fastq_path=Path(args.fastq),
+        platform=args.platform,
     )
 
     log = logging.getLogger(__name__)

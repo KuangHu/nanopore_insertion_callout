@@ -17,9 +17,12 @@ logger = logging.getLogger(__name__)
 
 def run_batch(input_dir, fastq_dir, output_dir, sample_list=None, threads=8):
     input_dir, fastq_dir, output_dir = map(Path, (input_dir, fastq_dir, output_dir))
+    platforms = {}
     if sample_list:
         with open(sample_list, newline="") as fh:
-            samples = [row["srr_accession"] for row in csv.DictReader(fh, delimiter="\t")]
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+        samples = [row["srr_accession"] for row in rows]
+        platforms = {row["srr_accession"]: row.get("platform") or "" for row in rows}
     else:
         samples = [p.parent.name for p in sorted(input_dir.glob("*/*_is_records_guide.json"))]
     failures = []
@@ -39,6 +42,7 @@ def run_batch(input_dir, fastq_dir, output_dir, sample_list=None, threads=8):
                 sys.executable, str(runner), "--is-records", str(records),
                 "--fastq", str(fastq), "--sample-id", sid,
                 "--output-dir", str(output_dir), "--threads", str(threads),
+                "--platform", platforms.get(sid, ""),
             ], check=True)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             logger.error("Partial circle failed for %s: %s", sid, exc)

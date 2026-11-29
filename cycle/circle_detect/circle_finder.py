@@ -20,6 +20,7 @@ from typing import Optional
 
 import pysam
 
+from ..preprocess.aligner import longest_per_zmw
 from ..processes import run_checked_pipe
 
 from ..utils import find_fastq, sort_temp
@@ -632,6 +633,7 @@ class CircleFinder:
         fastq_path: Path,
         ref_fasta: Path | None = None,
         trim_duplication: bool = False,
+        platform: str = "",
     ) -> Optional[Path]:
         """Run circle detection for one sample.
 
@@ -642,6 +644,7 @@ class CircleFinder:
             ref_fasta: Accepted for backward compatibility but ignored.
             trim_duplication: Cut a target site duplication seen in the junction
                 reads out of the consensus. Only safe when the consensus is accurate.
+            platform: The run's platform; PACBIO_SMRT runs are mapped with one read per ZMW.
 
         Returns:
             Path to the sample output directory, or ``None`` on failure.
@@ -664,9 +667,21 @@ class CircleFinder:
         bait_path = sample_dir / f"{sample_id}_bait.fa"
         bait_path, junction_map = self._build_bait_fasta(entries, bait_path)
 
-        # 3. Map FASTQ and collect junction reads
+        # 3. Map FASTQ and collect junction reads. PacBio subreads of one ZMW are passes over one
+        # molecule under one name: only the longest is mapped, as in the genome alignment of CLR runs.
         bam_path = sample_dir / f"{sample_id}.circle.sorted.bam"
-        bam = self._map_reads(fastq_path, bait_path, bam_path)
+        reads = Path(fastq_path)
+        if platform == "PACBIO_SMRT":
+            longest = sample_dir / f".{sample_id}.longest_subread.fastq"
+            n_in, n_out = longest_per_zmw(reads, longest)
+            if n_out < n_in:
+                reads = longest
+                logger.info(f"{sample_id}: mapping the longest subread of each ZMW, {n_out}/{n_in} reads")
+        try:
+            bam = self._map_reads(reads, bait_path, bam_path)
+        finally:
+            if reads != Path(fastq_path):
+                reads.unlink(missing_ok=True)
         if bam is None:
             logger.warning(f"Mapping failed for {sample_id}, skipping")
             return None
@@ -746,13 +761,14 @@ class CircleFinder:
                 ref_fasta = ref_map.get(sid)
 
             # Nanopore consensus sequences are too rough to cut by a few bases.
-            trim = row.get("platform") == "PACBIO_SMRT"
-            tasks.append((sid, fq, table_path, ref_fasta, trim))
+            platform = row.get("platform") or ""
+            trim = platform == "PACBIO_SMRT"
+            tasks.append((sid, fq, table_path, ref_fasta, trim, platform))
 
         logger.info(f"Running circle detection for {len(tasks)} samples")
 
         if parallel <= 1:
-            for sid, fq, table_path, ref_fasta, trim in tasks:
+            for sid, fq, table_path, ref_fasta, trim, platform in tasks:
                 try:
                     out = self.run_sample(
                         tldr_table=table_path,
@@ -760,6 +776,7 @@ class CircleFinder:
                         fastq_path=fq,
                         ref_fasta=ref_fasta,
                         trim_duplication=trim,
+                        platform=platform,
                     )
                     results[sid] = out
                 except Exception as exc:
@@ -771,7 +788,7 @@ class CircleFinder:
             logger.info(f"Running {len(tasks)} samples with {parallel} in parallel")
             with ProcessPoolExecutor(max_workers=parallel) as pool:
                 futures = {}
-                for sid, fq, table_path, ref_fasta, trim in tasks:
+                for sid, fq, table_path, ref_fasta, trim, platform in tasks:
                     fut = pool.submit(
                         _run_circle_worker,
                         sample_id=sid,
@@ -779,6 +796,7 @@ class CircleFinder:
                         table_path=table_path,
                         ref_fasta=ref_fasta,
                         trim_duplication=trim,
+                        platform=platform,
                         output_dir=self.output_dir,
                         threads=self.threads,
                         sort_memory=self.sort_memory,
@@ -823,6 +841,7 @@ def _run_circle_worker(
     min_consensus_entropy: float = DEFAULT_MIN_CONSENSUS_ENTROPY,
     flank_length: int | None = None,  # deprecated, ignored
     trim_duplication: bool = False,
+    platform: str = "",
 ) -> Optional[Path]:
     """Standalone worker function for parallel circle detection."""
     finder = CircleFinder(
@@ -840,6 +859,7 @@ def _run_circle_worker(
         fastq_path=fastq_path,
         ref_fasta=ref_fasta,
         trim_duplication=trim_duplication,
+        platform=platform,
     )
 
 

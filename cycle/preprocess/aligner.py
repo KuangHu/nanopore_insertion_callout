@@ -1,6 +1,7 @@
 """Align long reads to reference genomes with minimap2 → sorted BAM."""
 
 import gzip
+import hashlib
 import logging
 import math
 import os
@@ -64,32 +65,41 @@ def zmw_key(header: str) -> str:
 
 
 def longest_per_zmw(fastq: Path, out: Path) -> tuple[int, int]:
-    """Write the longest read of each ZMW to ``out`` (plain FASTQ); returns (reads in, reads out).
+    """Write the longest read of each ZMW to ``out`` (plain FASTQ), in file order; returns (reads in, reads out).
 
     CLR runs hold several subreads per ZMW, passes over one molecule, which pile up as
-    separate reads at one site and split one insertion into several calls. The subreads
-    of a ZMW are consecutive in the file.
+    separate reads at one site and split one insertion into several calls. The subreads of a
+    ZMW may lie anywhere in the file (a FASTQ given back from an evidence slice has them
+    apart), and of subreads of equal length the one whose bases have the lowest md5 is kept,
+    so the same reads give the same choice in any order. Nothing is written when no ZMW has
+    more than one read (reads out == reads in): use ``fastq`` itself then.
     """
     opener = gzip.open if str(fastq).endswith(".gz") else open
-    n_in = n_out = 0
-    best, best_key = None, None
-    pending = out.with_name(f".{out.name}.pending")
-    with opener(fastq, "rt") as handle, open(pending, "w") as sink:
-        while True:
-            record = [handle.readline() for _ in range(4)]
-            key = zmw_key(record[0]) if record[0] else None
-            if key != best_key or not record[0]:
-                if best is not None:
-                    sink.writelines(best)
-                    n_out += 1
-                best, best_key = None, key
-            if not record[0]:
-                break
+    best: dict[str, tuple[int, bytes, int]] = {}  # ZMW -> (-length, md5 of bases, position) of its longest read
+    n_in = 0
+    with opener(fastq, "rt") as handle:
+        while header := handle.readline():
+            sequence = handle.readline().rstrip("\n")
+            handle.readline()
+            handle.readline()
             n_in += 1
-            if best is None or len(record[1]) > len(best[1]):
-                best = record
+            key = zmw_key(header)
+            rank = (-len(sequence), hashlib.md5(sequence.encode()).digest(), n_in)
+            if key not in best or rank < best[key]:
+                best[key] = rank
+    keep = {position for _, _, position in best.values()}
+    if len(keep) == n_in:
+        return n_in, n_in
+    pending = out.with_name(f".{out.name}.pending")
+    position = 0
+    with opener(fastq, "rt") as handle, open(pending, "w") as sink:
+        while header := handle.readline():
+            record = [header, handle.readline(), handle.readline(), handle.readline()]
+            position += 1
+            if position in keep:
+                sink.writelines(record)
     pending.replace(out)
-    return n_in, n_out
+    return n_in, len(keep)
 
 
 class Aligner:
@@ -285,8 +295,10 @@ class Aligner:
             # CLR: one read per ZMW, the longest subread
             reads = fastq
             if preset == "map-pb":
-                reads = self.output_dir / f"{sid}.longest_subread.fastq"
-                n_in, n_out = longest_per_zmw(fastq, reads)
+                longest = self.output_dir / f"{sid}.longest_subread.fastq"
+                n_in, n_out = longest_per_zmw(fastq, longest)
+                if n_out < n_in:
+                    reads = longest
                 logger.info(f"{sid}: kept the longest subread of each ZMW, {n_out}/{n_in} reads")
             try:
                 bam = self.align(reads, ref, sample_id=sid, preset=preset)
