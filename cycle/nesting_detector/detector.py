@@ -164,14 +164,14 @@ class NestingDetector:
             return self.output_dir
 
         # 2. Write FASTA and run minimap2
-        fasta_path = self._write_fasta(sequences)
+        fasta_path, names = self._write_fasta(sequences)
         paf_path = self._run_minimap2(fasta_path)
         if paf_path is None:
             logger.error("minimap2 failed — aborting")
             return self.output_dir
 
         # 3. Parse PAF and detect nesting
-        blocks_by_pair = self._parse_paf(paf_path)
+        blocks_by_pair = {(names[q], names[t]): blocks for (q, t), blocks in self._parse_paf(paf_path).items()}
         events = self._detect_nesting(blocks_by_pair, sequences)
 
         # 4. Write output
@@ -244,14 +244,22 @@ class NestingDetector:
         logger.info("Built %d extended sequences", len(sequences))
         return sequences
 
-    def _write_fasta(self, sequences: dict[str, dict]) -> Path:
-        """Write extended sequences to FASTA."""
+    def _write_fasta(self, sequences: dict[str, dict]) -> tuple[Path, dict[str, str]]:
+        """Write extended sequences to FASTA, named by their rank in (length, sequence) order.
+
+        Under -X minimap2 aligns each pair once, with the name that sorts first as the query, so
+        names taken from record IDs would decide the direction of every alignment. Ranked names
+        make it follow the sequences alone: the shorter one (the core) is the query. Returns the
+        FASTA path and rank name -> record ID.
+        """
         fasta_path = self.output_dir / "extended_sequences.fasta"
+        order = sorted(sequences, key=lambda is_id: (sequences[is_id]["ext_length"], sequences[is_id]["extended_seq"], is_id))
+        names = {f"s{rank:09d}": is_id for rank, is_id in enumerate(order)}
         with open(fasta_path, "w") as fh:
-            for is_id, info in sequences.items():
-                fh.write(f">{is_id}\n{info['extended_seq']}\n")
+            for name, is_id in names.items():
+                fh.write(f">{name} {is_id}\n{sequences[is_id]['extended_seq']}\n")
         logger.info("Wrote %d sequences to %s", len(sequences), fasta_path.name)
-        return fasta_path
+        return fasta_path, names
 
     def _run_minimap2(self, fasta_path: Path) -> Optional[Path]:
         """Run minimap2 all-vs-all and write PAF output."""
@@ -260,7 +268,9 @@ class NestingDetector:
         cmd = [
             "minimap2",
             "-x", self.mm2_preset,
-            "-X",                       # all-vs-all (skip self hits)
+            # all-vs-all, each pair once; -X keeps every chain (it implies -P), so -N does not
+            # limit how many copies of one element are paired
+            "-X",
             "-c",                       # output CIGAR
             "--eqx",                    # use =/X in CIGAR
             "-t", str(self.threads),
