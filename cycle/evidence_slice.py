@@ -158,7 +158,7 @@ def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None,
     return always, boundary
 
 
-COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+COMPLEMENT = str.maketrans("ACGTNRYKMSWBDHVacgtnrykmswbdhv", "TGCANYRMKSWVHDBtgcanyrmkswvhdb")  # IUPAC codes too
 
 
 def restore_fastq(cram: Path, reference: Path | None = None):

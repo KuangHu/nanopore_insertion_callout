@@ -14,7 +14,7 @@ import pysam
 
 import json
 
-from cycle.evidence_slice import attach_counts, call_windows, full_depth_counts, make_slice
+from cycle.evidence_slice import attach_counts, call_windows, full_depth_counts, make_slice, restore_fastq
 
 ROOT = Path(__file__).resolve().parents[1]
 RNG = random.Random(3)
@@ -205,6 +205,21 @@ def site_bam(path: Path):
 RECORD = {"is_id": "r1", "insertion_site": {"contig": "chr1", "pos_5p": 1000, "pos_3p": 1000},
           "circle_evidence": {"n_tail_head_reads": 3, "n_tail_head_clipped_reads": 1, "n_multipass_circle_reads": 2,
                               "n_genome_head_reads": 40, "n_tail_genome_reads": 38}}
+
+
+class TestRestore(unittest.TestCase):
+    def test_reverse_strand_reads_with_ambiguity_codes_come_back_as_sequenced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.bam"
+            header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
+            with pysam.AlignmentFile(str(path), "wb", header=header) as bam:
+                read = pysam.AlignedSegment()
+                read.query_name, read.flag, read.reference_id, read.reference_start = "r", 16, 0, 10
+                read.query_sequence, read.cigartuples = "ACGTRYKMSWBDHVN", [(0, 15)]  # stored reverse-complemented
+                read.query_qualities = pysam.qualitystring_to_array("ABCDEFGHIJKLMNO")
+                bam.write(read)
+            restored = list(restore_fastq(path))
+        self.assertEqual(restored, [("r", "NBDHVWSKMRYACGT", "ONMLKJIHGFEDCBA")])
 
 
 class TestFullDepthCounts(unittest.TestCase):
