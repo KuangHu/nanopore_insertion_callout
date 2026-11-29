@@ -2,12 +2,16 @@
 
 Every pipeline script calls ``write_provenance`` for the directories it writes, which
 gets ``provenance_<step>.json``. The environment lock lists the conda packages
-(name-version-build) of the running interpreter's prefix.
+(name-version-build) of the running interpreter's prefix. ``cluster`` is the name the run
+gives itself in CYCLE_CLUSTER (lrc, igi-biotite; scripts/run_chunk.sh requires it), else
+Slurm's cluster name, else "unknown"; the host is recorded beside it.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -46,6 +50,9 @@ def write_provenance(out_dirs, step: str, parameters: dict, extra: dict | None =
         "code_commit": _run(["git", "-C", str(REPO), "rev-parse", "HEAD"]) or "unknown",
         "code_changed_files": subprocess.run(["git", "-C", str(REPO), "status", "--short"], capture_output=True,
                                              text=True).stdout.splitlines(),
+        "cluster": os.environ.get("CYCLE_CLUSTER") or os.environ.get("SLURM_CLUSTER_NAME") or "unknown",
+        "slurm_cluster": os.environ.get("SLURM_CLUSTER_NAME", ""),
+        "host": socket.gethostname(),
         "command": sys.argv,
         "parameters": {key: str(value) if isinstance(value, Path) else value for key, value in parameters.items()},
         "python": sys.version.split()[0],

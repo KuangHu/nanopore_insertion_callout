@@ -1,9 +1,11 @@
 """Every output directory says which code, environment and parameters made it."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cycle.preprocess.sniffles_runner import SnifflesRunner
 from cycle.provenance import write_provenance
@@ -20,6 +22,19 @@ class TestProvenance(unittest.TestCase):
         self.assertEqual(infos[0]["parameters"], {"threads": 4, "out": "/x"})
         self.assertEqual(infos[0]["note"], "n")
         self.assertIn("minimap2", infos[0]["tools"])
+
+    def test_cluster_name_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for env, want in (({"CYCLE_CLUSTER": "igi-biotite", "SLURM_CLUSTER_NAME": "x"}, "igi-biotite"),
+                              ({"SLURM_CLUSTER_NAME": "perceus-00"}, "perceus-00"), ({}, "unknown")):
+                with patch.dict(os.environ, env):
+                    for name in ("CYCLE_CLUSTER", "SLURM_CLUSTER_NAME"):
+                        if name not in env:
+                            os.environ.pop(name, None)
+                    write_provenance([Path(tmp)], "demo", {})
+                info = json.loads((Path(tmp) / "provenance_demo.json").read_text())
+                self.assertEqual(info["cluster"], want)
+                self.assertTrue(info["host"])
 
 
 class TestSnifflesOptions(unittest.TestCase):

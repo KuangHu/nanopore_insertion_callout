@@ -2,7 +2,8 @@
 # One chunk from download to deletion, gated on its samples' outputs.
 #
 # usage: bash scripts/run_chunk.sh <sample tsv> <chunk dir>
-# Needs in the environment: ISFINDER_FASTA, TNP_HMM (Pfam transposase models), KEEP_FAILED_DIR
+# Needs in the environment: CYCLE_CLUSTER (the cluster's name, recorded in every provenance file:
+# lrc, igi-biotite), ISFINDER_FASTA, TNP_HMM (Pfam transposase models), KEEP_FAILED_DIR
 # (run-wide folder for the data of the first failures of each step), DISK_LEDGER and DISK_BUDGET
 # (run-wide ledger folder and transient scratch budget in bytes, scripts/disk_budget.py), optionally
 # KEPT_CAP (bytes kept on scratch by finished chunks and the failed folder), and the pipeline's tools
@@ -34,7 +35,8 @@
 # Exits with the final gate's code: 0 only when every sample is done or excluded.
 set -uo pipefail
 TSV=$(readlink -f "$1"); OUT=$(readlink -f "$2")
-: "${ISFINDER_FASTA:?}" "${TNP_HMM:?}" "${KEEP_FAILED_DIR:?}"
+: "${CYCLE_CLUSTER:?}" "${ISFINDER_FASTA:?}" "${TNP_HMM:?}" "${KEEP_FAILED_DIR:?}"
+export CYCLE_CLUSTER
 THREADS=${THREADS:-52}; SORT_MEM=${SORT_MEM:-4G}; PAR=${PAR:-7}; PAR_THREADS=${PAR_THREADS:-8}; PAR20=${PAR20:-20}
 : "${DISK_LEDGER:?}" "${DISK_BUDGET:?}"
 CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
