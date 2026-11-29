@@ -4,11 +4,14 @@
 Usage:
     python scripts/run_evidence_slice.py --sample-list samples.tsv --fastq-dir sra_downloads \
         --align-dir alignments --sniffles-dir sniffles_output --circle-dir circle_output \
-        --partial-dir partial_circle_output --out-dir evidence_slices [--cap 50] [--bin-qualities] [--parallel 8]
+        --partial-dir partial_circle_output --formatter-dir is_formatter_output --out-dir evidence_slices \
+        [--cap 50] [--bin-qualities] [--parallel 8]
 
 Writes <out-dir>/<sample>/ and evidence_slices.tsv (one row per sample). A sample's slice is
 done only when its CRAM gave back exactly the kept reads; then <sample>/SLICE_OK holds the CRAM
-md5, which scripts/delete_sample_reads.py checks before deleting anything. A sample without a
+md5, which scripts/delete_sample_reads.py checks before deleting anything, and the sample's
+records carry their full-depth counts (``full_depth_counts``, ``counts_basis`` full depth; see
+cycle/evidence_slice.py), taken from the full data. A sample without a
 genome BAM, reference or VCF, or whose slice failed, is listed in slice_failed.tsv and the script
 exits 1.
 """
@@ -24,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from cycle.evidence_slice import make_slice
+from cycle.evidence_slice import attach_counts, make_slice
 from cycle.provenance import write_provenance
 from cycle.utils import find_fastq
 
@@ -34,7 +37,7 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--sample-list", "--fastq-dir", "--align-dir", "--sniffles-dir", "--circle-dir", "--partial-dir",
-                 "--out-dir"):
+                 "--formatter-dir", "--out-dir"):
         parser.add_argument(name, required=True)
     parser.add_argument("--cap", type=int, default=None,
                         help="at most this many non-junction reads per call window and per element")
@@ -67,12 +70,14 @@ def main() -> None:
             (out / sid / "SLICE_OK").unlink(missing_ok=True)
             jobs[pool.submit(make_slice, sid, fastq, bam, ref, vcf, Path(args.sniffles_dir) / sid / f"{sid}.table.txt",
                              Path(args.circle_dir) / sid, Path(args.partial_dir) / sid, out / sid,
-                             args.cap, args.bin_qualities)] = sid
+                             args.cap, args.bin_qualities,
+                             Path(args.formatter_dir) / sid / f"{sid}_is_records_guide.json")] = sid
         rows = []
         for future in as_completed(jobs):
             sid = jobs[future]
             try:
                 info = future.result()
+                attach_counts(Path(args.formatter_dir) / sid, out / sid, sid, {"source": "full_depth"})
             except Exception as exc:
                 logger.error(f"Evidence slice failed for {sid}: {exc}")
                 failed.append((sid, str(exc)[:300]))

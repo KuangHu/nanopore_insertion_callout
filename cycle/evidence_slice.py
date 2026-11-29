@@ -20,6 +20,11 @@ which every step after Sniffles can be rerun (``samtools fastq`` gives back the 
                                QUAL_BINS
   <sample>.sniffles.vcf.gz     the full Sniffles VCF (all SV types)
   <sample>.evidence.json       counts, read statistics, minimap2 preset, CRAM checksum
+  <sample>.full_depth_counts.tsv
+                               per record, from the full data before any read is deleted:
+                               tail-head (clipped too), multi-pass, partial-circle,
+                               genome-head (genome->element) and tail-genome (element->genome)
+                               read counts, site depth and empty-site reads (FULL_DEPTH_FIELDS)
   provenance_evidence_slice.json
 
 The reads come back with ``restore_fastq`` (scripts/slice_to_fastq.py), not ``samtools fastq``:
@@ -27,6 +32,12 @@ samtools 1.17 drops records that share a name with the one before, which CLR sub
 do. The CRAM is checked before the slice counts as written: ``restore_fastq`` must give back
 exactly the kept FASTQ records (names, bases and qualities, as a multiset), and its md5 is
 recorded. Any failure raises, so the caller marks the sample failed.
+
+The full-depth counts are permanent: a later slice of the same sample must give the same table
+(else it raises), and ``attach_counts`` copies them into the records as ``full_depth_counts``
+next to ``counts_basis``: full depth for the production run, and for records rerun from slices
+the slice's cap, so counts recomputed from a capped slice are marked capped. An existing
+``full_depth_counts`` block is never changed.
 """
 
 from __future__ import annotations
@@ -54,6 +65,12 @@ MATE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
 QUAL_BINS = [(5, 3), (10, 8), (15, 13), (20, 18), (25, 23), (30, 28), (40, 35), (93, 45)]
 BIN_TABLE = str.maketrans({chr(33 + q): chr(33 + next(v for hi, v in QUAL_BINS if q <= hi)) for q in range(94)})
 PROFILE_READS = 20000  # reads the quality profile is taken from
+EMPTY_SITE_FLANK = 100  # an empty-site read aligns through the site and this many bp each side
+MIN_SV = 50  # ... with no insertion or deletion this long there
+RECORD_COUNT_FIELDS = ["n_tail_head_reads", "n_tail_head_clipped_reads", "n_multipass_circle_reads",
+                       "n_genome_head_reads", "n_tail_genome_reads"]
+FULL_DEPTH_FIELDS = RECORD_COUNT_FIELDS + ["n_partial_circle_reads", "site_depth", "n_empty_site_reads"]
+RECORD_FILES = ["_is_records.json", "_is_records_annotated.json", "_is_records_guide.json"]
 csv.field_size_limit(2 ** 31 - 1)
 
 
@@ -173,9 +190,85 @@ def _n50(lengths: list[int]) -> int:
     return 0
 
 
+def _indel_within(read, start: int, end: int) -> bool:
+    """Whether the read's alignment has an insertion or deletion of MIN_SV bp or more in [start, end]."""
+    pos = read.reference_start
+    for op, length in read.cigartuples or []:
+        if op == 1 and length >= MIN_SV and start <= pos <= end:
+            return True
+        if op in (2, 3) and length >= MIN_SV and pos <= end and pos + length >= start:
+            return True
+        if op in (0, 2, 3, 7, 8):
+            pos += length
+    return False
+
+
+def full_depth_counts(records: Path | None, genome_bam: Path, partial_dir: Path | None, sample_id: str) -> list[dict]:
+    """Per record: its read counts as called, its partial-circle reads, and from the genome BAM the
+    primary reads over the insertion site (site depth) and those aligned through it, EMPTY_SITE_FLANK
+    bp each side, with no insertion or deletion of MIN_SV bp there (empty-site reads)."""
+    recs = json.loads(Path(records).read_text()) if records and Path(records).exists() else []
+    partial = defaultdict(set)
+    reads = Path(partial_dir) / f"{sample_id}_partial_circle_reads.tsv" if partial_dir else None
+    if reads and reads.exists():
+        with open(reads) as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                partial[row["is_id"]].add(row["read_name"])
+    rows = []
+    with pysam.AlignmentFile(str(genome_bam)) as bam:
+        for rec in recs:
+            site, ce = rec.get("insertion_site") or {}, rec.get("circle_evidence") or {}
+            depth = empty = 0
+            if site.get("contig") in bam.references:
+                lo, hi = sorted((int(site["pos_5p"]), int(site["pos_3p"])))
+                for read in bam.fetch(site["contig"], max(0, lo - 1), hi):
+                    if read.is_unmapped or read.is_secondary or read.is_supplementary:
+                        continue
+                    depth += 1
+                    a, b = lo - EMPTY_SITE_FLANK, hi + EMPTY_SITE_FLANK
+                    empty += read.reference_start <= a and read.reference_end >= b and not _indel_within(read, a, b)
+            rows.append({"is_id": rec["is_id"], **{f: int(ce.get(f) or 0) for f in RECORD_COUNT_FIELDS},
+                         "n_partial_circle_reads": len(partial.get(rec["is_id"], ())), "site_depth": depth,
+                         "n_empty_site_reads": int(empty)})
+    return rows
+
+
+def write_full_depth_counts(rows: list[dict], path: Path) -> None:
+    """Write the table; one already there must hold the same counts (they are never replaced)."""
+    text = "is_id\t" + "\t".join(FULL_DEPTH_FIELDS) + "\n" + "".join(
+        r["is_id"] + "\t" + "\t".join(str(r[f]) for f in FULL_DEPTH_FIELDS) + "\n" for r in rows)
+    if path.exists() and path.read_text() != text:
+        raise RuntimeError(f"{path} exists with other counts; full-depth counts are never replaced")
+    path.write_text(text)
+
+
+def attach_counts(records_dir: Path, slice_dir: Path, sample_id: str, basis: dict) -> int:
+    """Copy the slice's full-depth counts into the sample's record files as ``full_depth_counts``
+    and set ``counts_basis``; returns the number of records given counts. A record whose existing
+    ``full_depth_counts`` differ raises; records not in the table (new in a rerun) get None."""
+    with open(Path(slice_dir) / f"{sample_id}.full_depth_counts.tsv") as handle:
+        table = {r.pop("is_id"): {k: int(v) for k, v in r.items()} for r in csv.DictReader(handle, delimiter="\t")}
+    n = 0
+    for suffix in RECORD_FILES:
+        path = Path(records_dir) / f"{sample_id}{suffix}"
+        if not path.exists():
+            continue
+        recs = json.loads(path.read_text())
+        for rec in recs:
+            counts = table.get(rec["is_id"])
+            if rec.get("full_depth_counts") not in (None, counts):
+                raise RuntimeError(f"{sample_id} {rec['is_id']}: full_depth_counts already set to other values")
+            rec["full_depth_counts"], rec["counts_basis"] = counts, basis
+            n += counts is not None
+        pending = path.with_name(path.name + ".pending")
+        pending.write_text(json.dumps(recs, indent=2))
+        pending.replace(path)
+    return n
+
+
 def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, vcf: Path, table: Path | None,
                circle_dir: Path | None, partial_dir: Path | None, out_dir: Path, cap: int | None = None,
-               bin_qualities: bool = False) -> dict:
+               bin_qualities: bool = False, records: Path | None = None) -> dict:
     """Write and check the evidence slice of one sample in ``out_dir``; returns its summary."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -263,6 +356,8 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
     tmp_cram.replace(cram)
     subprocess.run(["samtools", "index", str(cram)], check=True)
     md5 = hashlib.md5(cram.read_bytes()).hexdigest()
+    write_full_depth_counts(full_depth_counts(records, genome_bam, partial_dir, sample_id),
+                            out_dir / f"{sample_id}.full_depth_counts.tsv")
 
     vcf_out = out_dir / f"{sample_id}.sniffles.vcf.gz"
     with open(vcf, "rb") as source, gzip.open(vcf_out, "wb") as sink:

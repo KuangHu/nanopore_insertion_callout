@@ -97,7 +97,7 @@ steps() {  # <sample tsv> <sort memory> <parallel>: every step after the downloa
     --fastq-dir "$OUT/sra_downloads" --output-dir "$OUT/partial_circle_output" --threads "$PAR_THREADS"
   python "$CODE/scripts/run_evidence_slice.py" --sample-list "$tsv" --fastq-dir "$OUT/sra_downloads" --align-dir "$OUT/alignments" \
     --sniffles-dir "$OUT/sniffles_output" --circle-dir "$OUT/circle_output" --partial-dir "$OUT/partial_circle_output" \
-    --out-dir "$OUT/evidence_slices" --parallel "$PAR20" ${SLICE_OPTS:-}
+    --formatter-dir "$OUT/is_formatter_output" --out-dir "$OUT/evidence_slices" --parallel "$PAR20" ${SLICE_OPTS:-}
 }
 
 gate() {

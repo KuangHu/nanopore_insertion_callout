@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pysam
 
-from cycle.evidence_slice import call_windows, make_slice
+import json
+
+from cycle.evidence_slice import attach_counts, call_windows, full_depth_counts, make_slice
 
 ROOT = Path(__file__).resolve().parents[1]
 RNG = random.Random(3)
@@ -182,6 +184,73 @@ class TestEvidenceSlice(unittest.TestCase):
         self.assertEqual((wrong_md5.returncode, kept_again), (1, True))
         self.assertEqual((done.returncode, gone, slice_kept), (0, [True, True, True], True), done.stderr)
         self.assertEqual([r["action"] for r in log][:2], ["kept", "kept"])
+
+
+def site_bam(path: Path):
+    """Reads over chr1:1000: e through it with no indel, i with a 60 bp insertion at it, s short of
+    the flanks, x secondary, p supplementary; f elsewhere."""
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+    reads = [("e", 800, [(0, 500)], 0), ("i", 800, [(0, 200), (1, 60), (0, 300)], 0), ("x", 800, [(0, 500)], 256),
+             ("p", 800, [(0, 500)], 2048), ("s", 950, [(0, 120)], 0), ("f", 3000, [(0, 300)], 0)]
+    with pysam.AlignmentFile(str(path), "wb", header=header) as bam:
+        for name, pos, cigar, flag in reads:
+            read = pysam.AlignedSegment()
+            n = sum(length for op, length in cigar if op in (0, 1))
+            read.query_name, read.query_sequence, read.flag = name, "A" * n, flag
+            read.reference_id, read.reference_start, read.mapping_quality, read.cigartuples = 0, pos, 60, cigar
+            bam.write(read)
+    pysam.index(str(path))
+
+
+RECORD = {"is_id": "r1", "insertion_site": {"contig": "chr1", "pos_5p": 1000, "pos_3p": 1000},
+          "circle_evidence": {"n_tail_head_reads": 3, "n_tail_head_clipped_reads": 1, "n_multipass_circle_reads": 2,
+                              "n_genome_head_reads": 40, "n_tail_genome_reads": 38}}
+
+
+class TestFullDepthCounts(unittest.TestCase):
+    def test_counts_as_called_plus_partial_circle_site_depth_and_empty_site_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            site_bam(tmp / "g.bam")
+            (tmp / "S_is_records_guide.json").write_text(json.dumps([RECORD]))
+            (tmp / "S_partial_circle_reads.tsv").write_text("read_name\tis_id\nq1\tr1\nq2\tr1\nq1\tr1\nq3\tother\n")
+            rows = full_depth_counts(tmp / "S_is_records_guide.json", tmp / "g.bam", tmp, "S")
+        self.assertEqual(rows, [{"is_id": "r1", "n_tail_head_reads": 3, "n_tail_head_clipped_reads": 1,
+                                 "n_multipass_circle_reads": 2, "n_genome_head_reads": 40, "n_tail_genome_reads": 38,
+                                 "n_partial_circle_reads": 2, "site_depth": 3, "n_empty_site_reads": 1}])
+
+    def test_rerun_records_get_the_full_counts_and_are_marked_capped_and_full_counts_never_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "slice").mkdir()
+            (tmp / "slice" / "S.full_depth_counts.tsv").write_text(
+                "is_id\tn_tail_head_reads\tn_genome_head_reads\nr1\t3\t40\n")
+            rerun = dict(RECORD, circle_evidence=dict(RECORD["circle_evidence"], n_genome_head_reads=30))
+            (tmp / "S_is_records.json").write_text(json.dumps([rerun, dict(rerun, is_id="new")]))
+            n = attach_counts(tmp, tmp / "slice", "S", {"source": "evidence_slice", "cap": 30, "capped": True})
+            recs = json.loads((tmp / "S_is_records.json").read_text())
+            (tmp / "slice" / "S.full_depth_counts.tsv").write_text("is_id\tn_tail_head_reads\tn_genome_head_reads\nr1\t3\t30\n")
+            with self.assertRaises(RuntimeError):
+                attach_counts(tmp, tmp / "slice", "S", {"source": "evidence_slice", "cap": 30, "capped": True})
+        self.assertEqual(n, 1)
+        self.assertEqual(recs[0]["full_depth_counts"], {"n_tail_head_reads": 3, "n_genome_head_reads": 40})
+        self.assertEqual(recs[0]["circle_evidence"]["n_genome_head_reads"], 30)
+        self.assertEqual(recs[0]["counts_basis"], {"source": "evidence_slice", "cap": 30, "capped": True})
+        self.assertIsNone(recs[1]["full_depth_counts"])
+
+    def test_a_second_slice_may_not_change_the_full_depth_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            (Path(tmp) / "S_is_records_guide.json").write_text(json.dumps([dict(RECORD, insertion_site={
+                "contig": "chr1", "pos_5p": 9150, "pos_3p": 9150})]))
+            make_slice("S", fx.tmp / "r.fastq.gz", fx.tmp / "g.bam", fx.tmp / "ref.fa", fx.tmp / "s.vcf", None,
+                       fx.tmp / "circle" / "S", None, fx.tmp / "out", None, False, fx.tmp / "S_is_records_guide.json")
+            table = (Path(tmp) / "out" / "S.full_depth_counts.tsv").read_text()
+            (Path(tmp) / "S_is_records_guide.json").write_text(json.dumps([RECORD]))
+            with self.assertRaises(RuntimeError):
+                make_slice("S", fx.tmp / "r.fastq.gz", fx.tmp / "g.bam", fx.tmp / "ref.fa", fx.tmp / "s.vcf", None,
+                           fx.tmp / "circle" / "S", None, fx.tmp / "out", None, False, fx.tmp / "S_is_records_guide.json")
+        self.assertIn("r1\t3\t1\t2\t40\t38\t0\t1\t0\n", table)  # w2 covers chr1:9150, nothing spans +-100
 
 
 class TestFailedSampleRetention(unittest.TestCase):
