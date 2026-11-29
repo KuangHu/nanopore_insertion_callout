@@ -9,6 +9,9 @@ DEFAULT_ASSEMBLY_TIMEOUT = 900
 DEFAULT_MIN_ENTROPY = 1.7         # bits/base; filters homopolymers, tandem repeats
 MAX_END_CLIP = 20                 # bases of the called consensus that may stay unaligned at each end
 MAX_FALLBACK_READS = 50           # reads tried, longest first, when the local assembly gives no contig
+# A record is built from at most this many of its reads, those with the lowest name hash (md5). The
+# evidence slice keeps exactly these (element_read_ids), so a rerun from the slice uses the same reads.
+MAX_ELEMENT_READS = 50
 POLISH_ROUNDS = 3                 # racon rounds on the backbone read
 POLISH_PAD = 500                  # bases kept on each side of the element in the backbone
 # Two records of a sample are copies of one element at this identity (by platform; the

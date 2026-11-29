@@ -207,6 +207,19 @@ RECORD = {"is_id": "r1", "insertion_site": {"contig": "chr1", "pos_5p": 1000, "p
                               "n_genome_head_reads": 40, "n_tail_genome_reads": 38}}
 
 
+
+class TestElementReads(unittest.TestCase):
+    def test_reads_a_record_was_built_from_are_kept_whatever_the_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            records = Path(tmp) / "S_is_records_guide.json"
+            records.write_text(json.dumps([{**RECORD, "element_read_ids": ["far"]}]))
+            make_slice("S", fx.tmp / "r.fastq.gz", fx.tmp / "g.bam", fx.tmp / "ref.fa", fx.tmp / "s.vcf", None,
+                       fx.tmp / "circle" / "S", None, fx.tmp / "out", 0, False, records)
+            names = {r[0] for r in fx.restored()}
+        self.assertIn("far", names)
+        self.assertNotIn("u", names)
+
 class TestRestore(unittest.TestCase):
     def test_reverse_strand_reads_with_ambiguity_codes_come_back_as_sequenced(self):
         with tempfile.TemporaryDirectory() as tmp:

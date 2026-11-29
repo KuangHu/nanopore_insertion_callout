@@ -274,6 +274,10 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
     out_dir.mkdir(parents=True, exist_ok=True)
     windows = call_windows(vcf, table)
     always, by_call = junction_reads(sample_id, table, circle_dir, partial_dir)
+    # The reads each record was built from: a rerun needs exactly these to give the same sequence
+    if records and Path(records).exists():
+        for record in json.loads(Path(records).read_text()):
+            always.update(record.get("element_read_ids", []))
 
     # Reads per call window, and the preset the genome alignment used
     by_window = defaultdict(list)

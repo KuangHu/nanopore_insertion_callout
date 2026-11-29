@@ -8,6 +8,7 @@ Output: JSON (ISExtractor-compatible) and TSV per sample.
 """
 
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ from .config import (
     COPY_MIN_IDENTITY,
     LOCAL_COPY_MIN_COVERAGE,
     LOCAL_COPY_WINDOW,
+    MAX_ELEMENT_READS,
     MAX_END_CLIP,
     MAX_FALLBACK_READS,
     MAX_OVERHANG,
@@ -817,7 +819,7 @@ class ISFormatter:
             "element_group": is_info["is_uuid"],
             "assembly_method": assembly_method,
             # The one read the sequence was taken from (empty for an assembly or the caller's
-            # consensus), and how many reads of the element were available.
+            # consensus), and how many reads it was built from (at most MAX_ELEMENT_READS).
             "sequence_read_id": sequence_read_id,
             "n_element_reads": n_reads,
             # Later steps may replace "none" with "is_reference_hit" or "transposase_domain".
@@ -924,6 +926,9 @@ class ISFormatter:
                     reads = sure
                 else:
                     ambiguous = bool(reads)
+            # At most MAX_ELEMENT_READS, by lowest name hash, in name order: the evidence slice keeps
+            # these reads, so a rerun from it assembles from the same reads in the same order.
+            reads = sorted(sorted(reads, key=lambda read: hashlib.md5(read[0].encode()).hexdigest())[:MAX_ELEMENT_READS])
 
             is_seq = ""
             upstream = ""
@@ -987,6 +992,7 @@ class ISFormatter:
             record["flank_status"] = "ambiguous" if ambiguous else "ok" if upstream and downstream else "missing"
             # every step that failed or timed out, and what was used instead, in order
             record["fallbacks"] = fallbacks
+            record["element_read_ids"] = [read[0] for read in reads]
             records.append(record)
 
         self._group_copies(records, assembly_dir, COPY_MIN_IDENTITY.get(platform, COPY_MIN_IDENTITY["OXFORD_NANOPORE"]))
