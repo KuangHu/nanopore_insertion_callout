@@ -61,6 +61,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="TSV file with 'srr_accession' column to restrict processing to those samples.",
     )
+    parser.add_argument(
+        "--skip-raw-reads",
+        action="store_true",
+        help="Leave out records whose sequence is one raw read (assembly_method longest_read).",
+    )
     return parser.parse_args()
 
 
@@ -88,6 +93,7 @@ def main() -> None:
         min_length=args.min_length,
         max_mismatches=args.max_mismatches,
         min_length_for_mismatch=args.min_length_for_mismatch,
+        skip_raw_reads=args.skip_raw_reads,
     )
     results = gf.find_guides_batch(input_dir, parallel=args.parallel, sample_ids=sample_ids)
 

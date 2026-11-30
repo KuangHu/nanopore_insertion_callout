@@ -14,6 +14,9 @@ MAX_FALLBACK_READS = 50           # reads tried, longest first, when the local a
 # A record is built from at most this many of its reads, those with the lowest name hash (md5). The
 # evidence slice keeps exactly these (element_read_ids), so a rerun from the slice uses the same reads.
 MAX_ELEMENT_READS = 50
+# assembly_method of a record whose sequence is one raw read: nothing assembled or polished it. The ORF,
+# guide and clustering steps can leave these records out (--skip-raw-reads).
+RAW_READ_METHOD = "longest_read"
 POLISH_ROUNDS = 3                 # racon rounds on the backbone read
 POLISH_PAD = 500                  # bases kept on each side of the element in the backbone
 # Two records of a sample are copies of one element at this identity (by platform; the

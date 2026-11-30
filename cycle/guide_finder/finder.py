@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from ..is_formatter.config import RAW_READ_METHOD
 from .alignment import ShortAlignmentFinder
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,9 @@ class GuideFinder:
         max_mismatches: int = 1,
         min_length_for_mismatch: int = 12,
         check_revcomp: bool = True,
+        skip_raw_reads: bool = False,
     ) -> None:
+        self.skip_raw_reads = skip_raw_reads
         self.aligner = ShortAlignmentFinder(
             min_length=min_length,
             max_mismatches=max_mismatches,
@@ -79,7 +82,9 @@ class GuideFinder:
 
         total_hits = 0
         for rec in records:
-            hits = self._search_record(rec)
+            # A raw-read record left out (skip_raw_reads) gets no hits
+            raw = self.skip_raw_reads and rec.get("assembly_method") == RAW_READ_METHOD
+            hits = [] if raw else self._search_record(rec)
             rec["guide_hits"] = hits
             rec["guide_summary"] = self._summarise(hits)
             total_hits += len(hits)
@@ -148,6 +153,7 @@ class GuideFinder:
                         self.aligner.max_mismatches,
                         self.aligner.min_length_for_mismatch,
                         self.aligner.check_revcomp,
+                        self.skip_raw_reads,
                     )
                     futures[fut] = jf.name
 
@@ -259,6 +265,7 @@ def _guide_worker(
     max_mismatches: int,
     min_length_for_mismatch: int,
     check_revcomp: bool,
+    skip_raw_reads: bool,
 ) -> Optional[Path]:
     """Standalone worker for ProcessPoolExecutor."""
     gf = GuideFinder(
@@ -266,5 +273,6 @@ def _guide_worker(
         max_mismatches=max_mismatches,
         min_length_for_mismatch=min_length_for_mismatch,
         check_revcomp=check_revcomp,
+        skip_raw_reads=skip_raw_reads,
     )
     return gf.find_guides_sample(json_path)

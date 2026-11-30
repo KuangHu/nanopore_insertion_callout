@@ -22,6 +22,7 @@ from .config import (
     DEFAULT_MIN_SEQ_ID,
     DEFAULT_MMSEQS_THREADS,
 )
+from ..is_formatter.config import RAW_READ_METHOD
 from .variant_analyzer import VariantAnalyzer
 
 log = logging.getLogger(__name__)
@@ -50,8 +51,10 @@ class SystemClusterer:
         jaccard_sim_threshold: float = DEFAULT_JACCARD_SIM_THRESHOLD,
         flanking_edit_threshold: int = DEFAULT_FLANKING_EDIT_THRESHOLD,
         mmseqs_threads: int = DEFAULT_MMSEQS_THREADS,
+        skip_raw_reads: bool = False,
     ):
         self.output_dir = Path(output_dir)
+        self.skip_raw_reads = skip_raw_reads
         self.min_seq_id = min_seq_id
         self.coverage = coverage
         self.cov_mode = cov_mode
@@ -153,6 +156,7 @@ class SystemClusterer:
         fasta_path = self.output_dir / "all_proteins.faa"
         metadata: dict[str, dict] = {}
         fasta_lines: list[str] = []
+        n_raw = 0
 
         for fmt_dir in formatter_dirs:
             fmt_dir = Path(fmt_dir)
@@ -170,6 +174,9 @@ class SystemClusterer:
                     is_id = rec["is_id"]
                     if is_id in metadata:
                         continue  # deduplicate
+                    if self.skip_raw_reads and rec.get("assembly_method") == RAW_READ_METHOD:
+                        n_raw += 1
+                        continue
 
                     orfs = (rec.get("orf_annotation") or {}).get("orfs", [])
                     orf_entries = []
@@ -214,6 +221,8 @@ class SystemClusterer:
                         "is_length": rec.get("is_element", {}).get("length", 0),
                     }
 
+        if n_raw:
+            log.info("Left out %d raw-read records", n_raw)
         fasta_path.write_text("\n".join(fasta_lines) + "\n" if fasta_lines else "")
         log.info("Wrote %d protein sequences to %s", len(fasta_lines) // 2, fasta_path)
         return fasta_path, metadata

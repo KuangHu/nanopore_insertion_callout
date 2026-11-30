@@ -82,6 +82,11 @@ def main():
         action="store_true",
         help="Re-run even if output already exists",
     )
+    parser.add_argument(
+        "--skip-raw-reads",
+        action="store_true",
+        help="Leave out records whose sequence is one raw read (assembly_method longest_read).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -97,6 +102,7 @@ def main():
         jaccard_sim_threshold=args.jaccard_sim_threshold,
         flanking_edit_threshold=args.flanking_edit_threshold,
         mmseqs_threads=args.threads,
+        skip_raw_reads=args.skip_raw_reads,
     )
 
     results_path = clusterer.run(

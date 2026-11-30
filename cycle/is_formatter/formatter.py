@@ -41,6 +41,7 @@ from .config import (
     MAX_OVERHANG,
     POLISH_PAD,
     POLISH_ROUNDS,
+    RAW_READ_METHOD,
 )
 
 logger = logging.getLogger(__name__)
@@ -554,7 +555,7 @@ class ISFormatter:
                 return (*self._element_and_flanks(polished, loc, flank_size), "polished_read", read_id, n_polishing)
             fallbacks.append("polishing: element not found in the polished read; raw read used")
 
-        return (*self._element_and_flanks(read_seq, (is_start, is_end, strand), flank_size), "longest_read", read_id, 0)
+        return (*self._element_and_flanks(read_seq, (is_start, is_end, strand), flank_size), RAW_READ_METHOD, read_id, 0)
 
     def _polish(
         self, backbone: str, backbone_id: str, reads: list[tuple[str, str, str]], work_dir: Path,

@@ -11,15 +11,18 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from ..is_formatter.config import RAW_READ_METHOD
+
 logger = logging.getLogger(__name__)
 
 
 class ORFAnnotator:
     """Predict ORFs on IS element sequences with Prodigal (meta mode)."""
 
-    def __init__(self) -> None:
+    def __init__(self, skip_raw_reads: bool = False) -> None:
         if not shutil.which("prodigal"):
             raise RuntimeError("prodigal not found in PATH")
+        self.skip_raw_reads = skip_raw_reads
 
     # ------------------------------------------------------------------
     # Public API
@@ -49,12 +52,18 @@ class ORFAnnotator:
             logger.warning(f"No records in {json_path.name}")
             return None
 
-        # Collect sequences keyed by index for batch prodigal call
+        # Collect sequences keyed by index for batch prodigal call. A raw-read record left out
+        # (skip_raw_reads) gets no annotation, like a record without a sequence.
         seqs: dict[int, str] = {}
+        n_raw = 0
         for idx, rec in enumerate(records):
             seq = (rec.get("is_element") or {}).get("sequence", "")
-            if seq:
+            if self.skip_raw_reads and rec.get("assembly_method") == RAW_READ_METHOD:
+                n_raw += 1
+            elif seq:
                 seqs[idx] = seq
+        if n_raw:
+            logger.info(f"{json_path.name}: {n_raw} raw-read records left unannotated")
 
         if not seqs:
             logger.info(f"No IS sequences to annotate in {json_path.name}")
@@ -148,7 +157,7 @@ class ORFAnnotator:
             with ProcessPoolExecutor(max_workers=parallel) as pool:
                 futures = {}
                 for jf in json_files:
-                    fut = pool.submit(_annotate_worker, jf)
+                    fut = pool.submit(_annotate_worker, jf, self.skip_raw_reads)
                     futures[fut] = jf.name
 
                 for fut in as_completed(futures):
@@ -349,7 +358,7 @@ class ORFAnnotator:
 # Worker for parallel execution
 # ------------------------------------------------------------------
 
-def _annotate_worker(json_path: Path) -> Optional[Path]:
+def _annotate_worker(json_path: Path, skip_raw_reads: bool) -> Optional[Path]:
     """Standalone worker for ProcessPoolExecutor."""
-    annotator = ORFAnnotator()
+    annotator = ORFAnnotator(skip_raw_reads=skip_raw_reads)
     return annotator.annotate_sample(json_path)

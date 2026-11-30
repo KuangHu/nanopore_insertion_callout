@@ -43,6 +43,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="TSV file with 'srr_accession' column to restrict processing to those samples.",
     )
+    parser.add_argument(
+        "--skip-raw-reads",
+        action="store_true",
+        help="Leave out records whose sequence is one raw read (assembly_method longest_read).",
+    )
     return parser.parse_args()
 
 
@@ -66,7 +71,7 @@ def main() -> None:
         sample_ids = set(pd.read_csv(args.sample_list, sep="\t")["srr_accession"])
         logger.info(f"Restricting to {len(sample_ids)} samples from {args.sample_list}")
 
-    annotator = ORFAnnotator()
+    annotator = ORFAnnotator(skip_raw_reads=args.skip_raw_reads)
     results = annotator.annotate_batch(input_dir, parallel=args.parallel, sample_ids=sample_ids)
 
     succeeded = sum(1 for v in results.values() if v is not None)
