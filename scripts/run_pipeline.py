@@ -194,6 +194,15 @@ def parse_args():
 # Discovery helpers
 # ------------------------------------------------------------------
 
+def failed_downloads(fastq_dir: Path) -> set[str]:
+    """Runs whose download_status.tsv entry is not ok; their reads are never used."""
+    status_path = fastq_dir / "download_status.tsv"
+    if not status_path.exists():
+        return set()
+    status = pd.read_csv(status_path, sep="\t", dtype=str)
+    return set(status.loc[status["download_status"] != "ok", "srr_accession"])
+
+
 def discover_resolve_status(ref_dir: Path) -> dict[str, dict]:
     """Read organism-keyed ref_map from resolve_status.tsv saved by the resolve stage."""
     ref_map: dict[str, dict] = {}
@@ -461,9 +470,12 @@ def main():
             ref_map = discover_existing_refs(Path(args.ref_dir))
 
         # One index per reference and preset; PacBio presets need the reads, so runs not yet
-        # downloaded get their index in the align step
+        # downloaded get their index in the align step. A failed download's reads are never read.
         fastq_dir = Path(args.fastq_dir)
+        failed = failed_downloads(fastq_dir)
         for _, row in metadata.iterrows():
+            if row["srr_accession"] in failed:
+                continue
             info = ref_map.get(row.get("organism", ""))
             try:
                 fq = find_fastq(fastq_dir, row["srr_accession"]) if info and fastq_dir.is_dir() else None
@@ -491,11 +503,7 @@ def main():
             ref_map = discover_existing_refs(Path(args.ref_dir))
 
         # A run whose download failed (for example a truncated file) is not aligned even when a file exists
-        failed_downloads = set()
-        status_path = Path(args.fastq_dir) / "download_status.tsv"
-        if status_path.exists():
-            status = pd.read_csv(status_path, sep="\t", dtype=str)
-            failed_downloads = set(status.loc[status["download_status"] != "ok", "srr_accession"])
+        failed = failed_downloads(Path(args.fastq_dir))
 
         sample_map = []
         skipped = 0
@@ -505,7 +513,7 @@ def main():
         for _, row in metadata.iterrows():
             sid = row["srr_accession"]
             org = row.get("organism", "")
-            if sid in failed_downloads:
+            if sid in failed:
                 logger.warning(f"Download of {sid} failed, not aligning it")
                 skipped += 1
                 continue

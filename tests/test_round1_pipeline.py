@@ -527,10 +527,12 @@ class TestRound1Pipeline(TemporaryTest):
                     patch.object(pipeline, 'Aligner', side_effect=aligner_factory(aligner)):
                 run_main(pipeline, ['--metadata', metadata, '--fastq-dir', fastq_dir, '--ref-dir', self.root / 'ref',
                                     '--align-dir', self.root / 'aln', '--steps', 'download', 'align'])
+            moved = fastq_dir / 'SRRTR1.failed' / truncated.name  # the failed download's files move aside (v1.0.3)
             with self.assertRaises(EOFError):  # the file left by the download really is unreadable
-                gzip.open(truncated).read()
+                gzip.open(moved).read()
             used = [str(s['fastq']) for s in aligned]
             self.assertNotIn(str(truncated), used, 'a gzip file cut in half was passed to alignment')
+            self.assertNotIn(str(moved), used, 'a gzip file cut in half was passed to alignment')
 
         with self.subTest('paired run'):
             paired = self.root / 'paired'

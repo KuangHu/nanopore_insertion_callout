@@ -104,10 +104,12 @@ class SRADownloader:
         the failed attempt are removed first). A short-read run, and a FASTQ whose bases differ
         from its own file's count, are not retried. The method that worked is kept in
         ``method_used``. Returns the path to the output file on success, None on failure (the
-        last attempt's files stay for inspection).
+        last attempt's files move to ``<srr>.failed/``, where no step looks for reads; the chunk's
+        cleanup keeps or deletes them with the run's other files).
         """
         for method in self.methods:
-            # a failed attempt's files (FASTQ, .sra, a prefetch folder) go before the next method
+            # a failed attempt's files (FASTQ, .sra, a prefetch folder, an earlier <srr>.failed) go
+            # before the next method
             for leftover in [*self.output_dir.glob(f"{srr}[._]*"), self.output_dir / srr]:
                 if leftover.is_dir():
                     shutil.rmtree(leftover)
@@ -119,8 +121,15 @@ class SRADownloader:
                 self.count_mismatch_runs.discard(srr)
                 return result
             if srr in self.short_read_runs or srr in self.count_mismatch_runs:
-                return None
+                break
             logger.warning(f"{srr}: no usable download by {method}")
+        failed = self.output_dir / f"{srr}.failed"
+        leftovers = [p for p in [*self.output_dir.glob(f"{srr}[._]*"), self.output_dir / srr] if p.exists() and p != failed]
+        if leftovers:
+            failed.mkdir(exist_ok=True)
+            for leftover in leftovers:
+                shutil.move(str(leftover), str(failed / leftover.name))
+            logger.warning(f"{srr}: the failed download's files moved to {failed.name}/")
         return None
 
     def _extract(self, srr: str) -> Optional[tuple[int, str]]:
@@ -229,7 +238,8 @@ class SRADownloader:
             logger.info(f"  -> {[f.name for f in matches]}")
             # Each file is read to the end once. Its bases must equal what the .sra holds for the
             # reads written (sra-stat), or for an ENA FASTQ, which has no such count, the metadata's
-            # total_bases. The files stay for inspection; download_status.tsv marks the run.
+            # total_bases. A file that fails moves aside with the run's other files (download_one),
+            # and download_status.tsv marks the run.
             reads = bases = 0
             for path in matches:
                 counts = self._count(path)
