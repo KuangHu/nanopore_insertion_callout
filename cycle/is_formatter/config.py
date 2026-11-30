@@ -3,9 +3,11 @@
 DEFAULT_FORMATTER_OUTPUT_DIR = "data/is_formatter_output"
 DEFAULT_FLANK_SIZE = 80            # bp, matches ISExtractor default
 DEFAULT_MIN_READS_FOR_ASSEMBLY = 3
-# seconds for each assembly, polishing or alignment step of one element. Fixed and generous: at 120 s,
-# steps timed out on busy nodes (6-8 chunks per node), so the result depended on the node's load.
-DEFAULT_ASSEMBLY_TIMEOUT = 900
+# seconds for each assembly, polishing or alignment step of one element. Fixed and generous, so a result
+# does not depend on the node's load: at 120 s, steps timed out on busy nodes (6-8 chunks per node). At
+# 900 s no step timed out in the f3b6dae final round on lr7, where the slowest sample took 218 s for all
+# 55 of its records. Every timeout is written into the record's fallbacks ("... timed out after N s").
+DEFAULT_ASSEMBLY_TIMEOUT = 3600
 DEFAULT_MIN_ENTROPY = 1.7         # bits/base; filters homopolymers, tandem repeats
 MAX_END_CLIP = 20                 # bases of the called consensus that may stay unaligned at each end
 MAX_FALLBACK_READS = 50           # reads tried, longest first, when the local assembly gives no contig

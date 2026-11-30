@@ -159,7 +159,7 @@ class TestCompleteBoundary(TemporaryTest):
         with patch('cycle.is_formatter.formatter.subprocess.run', return_value=MagicMock(
             returncode=0, stdout=sam.encode(),
         )):
-            return obj._locate_is_in_contig('A' * 2000, 'A' * 1000, self.root)
+            return obj._locate_is_in_contig('A' * 2000, 'A' * 1000, self.root, [])
 
     def test_clipped_alignment_cannot_define_full_element(self):
         for cigar in ('400S200M400S', '400H200M400H', '200M', '500M10N500M'):

@@ -374,12 +374,13 @@ class ISFormatter:
         return longest
 
     def _locate_is_in_contig(
-        self, contig_seq: str, consensus_seq: str, work_dir: Path,
+        self, contig_seq: str, consensus_seq: str, work_dir: Path, fallbacks: list[str],
     ) -> Optional[tuple[int, int, str]]:
         """Map IS consensus to contig via minimap2 and return (start, end, strand).
 
         Writes temporary FASTA files for the contig and consensus, runs
-        minimap2 -a, and parses the SAM output for the best alignment.
+        minimap2 -a, and parses the SAM output for the best alignment. A timeout
+        is added to ``fallbacks``.
         """
         contig_fa = work_dir / "contig.fa"
         consensus_fa = work_dir / "consensus.fa"
@@ -402,6 +403,7 @@ class ISFormatter:
                 return None
         except subprocess.TimeoutExpired:
             logger.warning(f"minimap2 timed out locating the element in {contig_fa}")
+            fallbacks.append(f"locating the element: minimap2 timed out after {self.assembly_timeout} s")
             return None
         except Exception:
             return None
@@ -530,7 +532,7 @@ class ISFormatter:
         backbone = None
         by_length = sorted(reads, key=lambda read: len(read[1]), reverse=True)
         for read_id, read_seq, _ in by_length[:MAX_FALLBACK_READS]:
-            loc = self._locate_is_in_contig(read_seq, consensus_seq, work_dir)
+            loc = self._locate_is_in_contig(read_seq, consensus_seq, work_dir, fallbacks)
             if loc is None:
                 continue
             complete = loc[0] >= flank_size and len(read_seq) - loc[1] >= flank_size
@@ -547,7 +549,7 @@ class ISFormatter:
         window = read_seq[max(0, is_start - POLISH_PAD):is_end + POLISH_PAD]
         polished, n_polishing = self._polish(window, read_id, reads, work_dir, fallbacks, preset)
         if polished is not None:
-            loc = self._locate_is_in_contig(polished, consensus_seq, work_dir)
+            loc = self._locate_is_in_contig(polished, consensus_seq, work_dir, fallbacks)
             if loc is not None:
                 return (*self._element_and_flanks(polished, loc, flank_size), "polished_read", read_id, n_polishing)
             fallbacks.append("polishing: element not found in the polished read; raw read used")
@@ -964,9 +966,7 @@ class ISFormatter:
 
                 contig = self._assemble_reads(fastq_path, is_work, fallbacks)
                 if contig is not None:
-                    loc = self._locate_is_in_contig(
-                        contig, consensus_seq, is_work,
-                    )
+                    loc = self._locate_is_in_contig(contig, consensus_seq, is_work, fallbacks)
                     if loc is not None:
                         is_seq, upstream, downstream = self._element_and_flanks(contig, loc, self.flank_size)
                         assembly_method = "assembly"
