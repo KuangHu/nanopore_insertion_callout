@@ -131,7 +131,8 @@ def report(args) -> int:
         for bucket, rows in sorted(buckets.items()):
             sums = {c: sum(int(r[c]) for r in rows.values()) for c in cats}
             scratch = sum(v for c, v in sums.items() if c in ("downloads", "bams", "cache"))
-            peak = max(peak, (scratch, bucket))
+            if peak[1] is None or scratch > peak[0]:
+                peak = (scratch, bucket)
             for c in cats:
                 peak_cat[c] = max(peak_cat[c], sums[c])
         if peak[1] is not None:
