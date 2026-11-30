@@ -28,6 +28,18 @@ DEFAULT_DOWNLOAD_DIR = "data/sra_downloads"
 # refused or reset connections at 20 concurrent runs (pilot 2026-11-28, 0 of 99 complete) and has
 # no FASTQ for some ERR runs.
 DEFAULT_DOWNLOAD_METHODS = ["aws-http", "prefetch", "ena-ftp"]
+# Methods that download the run's .sra file from NCBI. The .sra is checked (vdb-validate) and its
+# FASTQ must hold exactly the bases sra-stat counts in that file for the reads written; the
+# metadata's total_bases is only compared (bases_to_metadata). A mismatch is final: another
+# method downloads the same file.
+NCBI_METHODS = ("aws-http", "prefetch", "aws-cp", "gcp-cp")
+# PacBio RS runs loaded from HDF5 keep subreads, adapters and a circular-consensus table in one
+# file. fasterq-dump writes the consensus table (0.8-5% of the bases, 5 of 5 RS runs checked
+# 2026-11-29) or, in a file without one, whole polymerase reads with the adapters inside. Their
+# subreads are the biological reads of the SEQUENCE table that pass the filter (fastq-dump; its
+# bases equalled sra-stat base_count_bio - base_count_bio_bad in 12 of 12 files).
+PACBIO_HDF5_SCHEMA = "NCBI:SRA:PacBio:smrt:db"
+SUBREAD_DUMP = "fastq-dump --table SEQUENCE --split-spot --skip-technical --read-filter pass -Z"
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
 DEFAULT_EXTRACTION_THREADS = 8

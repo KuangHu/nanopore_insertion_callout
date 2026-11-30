@@ -27,7 +27,8 @@
 # Evidence slices keep at most 30 non-junction reads per call window and per element (--cap 30, the
 # cap chosen by slice acceptance); SLICE_OPTS adds options to run_evidence_slice.py (a later --cap wins).
 #
-# Steps: download (NCBI's AWS bucket first, then prefetch, then ENA; bases checked), index, align, Sniffles + circle +
+# Steps: download (NCBI's AWS bucket first, then prefetch, then ENA; each .sra checked with vdb-validate and its
+# FASTQ bases equal to sra-stat's count for the file; PacBio RS files give their subreads), index, align, Sniffles + circle +
 # format, ORF, element evidence, guide, partial circles, evidence slices. Then the gate
 # (scripts/chunk_status.py): samples whose step was killed for memory are run once more from
 # alignment with four times the sort memory and half the parallelism, and the gate runs again.

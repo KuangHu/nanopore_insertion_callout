@@ -2,6 +2,7 @@
 
 import gzip
 import logging
+import re
 import subprocess
 import shutil
 from pathlib import Path
@@ -17,6 +18,9 @@ from .config import (
     DEFAULT_EXTRACTION_THREADS,
     LONG_READ_CHECK,
     MIN_LONG_READ,
+    NCBI_METHODS,
+    PACBIO_HDF5_SCHEMA,
+    SUBREAD_DUMP,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,9 @@ class SRADownloader:
         self.short_read_runs: set[str] = set()
         self.count_mismatch_runs: set[str] = set()
         self.method_used: dict[str, str] = {}
+        # per run: FASTQ bases, the bases its .sra holds for the reads written, the ratio to the
+        # metadata's total_bases, and how the FASTQ was written
+        self.base_check: dict[str, dict] = {}
 
     @staticmethod
     def _longest_read(path: Path) -> int:
@@ -59,13 +66,14 @@ class SRADownloader:
                     break
         return longest
 
-    def _build_cmd(self, accessions: list[str], methods: Optional[list[str]] = None) -> list[str]:
+    def _build_cmd(self, accessions: list[str], methods: Optional[list[str]] = None,
+                   output_format: Optional[str] = None) -> list[str]:
         """Build the kingfisher get command."""
         cmd = [
             "kingfisher", "get",
             "-r", *accessions,
             "-m", *(methods or self.methods),
-            "-f", self.output_format,
+            "-f", output_format or self.output_format,
             "--output-directory", str(self.output_dir),
             "--download-threads", str(self.download_threads),
             "-t", str(self.extraction_threads),
@@ -91,10 +99,11 @@ class SRADownloader:
     def download_one(self, srr: str, expected_bases: Optional[int] = None) -> Optional[Path]:
         """Download a single SRR accession, trying each method in turn.
 
-        A method whose download fails, is cut short or has the wrong number of bases is followed
-        by the next one (leftovers of the failed attempt are removed first); a short-read run is
-        not retried. The method that worked is kept in ``method_used``. Returns the path to the
-        output file on success, None on failure (the last attempt's files stay for inspection).
+        A method whose download fails or is cut short is followed by the next one (leftovers of
+        the failed attempt are removed first). A short-read run, and a FASTQ whose bases differ
+        from its own file's count, are not retried. The method that worked is kept in
+        ``method_used``. Returns the path to the output file on success, None on failure (the
+        last attempt's files stay for inspection).
         """
         for method in self.methods:
             # a failed attempt's files (FASTQ, .sra, a prefetch folder) go before the next method
@@ -108,14 +117,60 @@ class SRADownloader:
                 self.method_used[srr] = method
                 self.count_mismatch_runs.discard(srr)
                 return result
-            if srr in self.short_read_runs:
+            if srr in self.short_read_runs or srr in self.count_mismatch_runs:
                 return None
             logger.warning(f"{srr}: no usable download by {method}")
         return None
 
+    def _extract(self, srr: str) -> Optional[tuple[int, str]]:
+        """Check the downloaded .sra and write its FASTQ; the .sra is removed after.
+
+        Returns the bases the file holds for the reads written (sra-stat) and how they were
+        written, or None when the file is damaged or could not be read or written.
+        """
+        sra = self.output_dir / f"{srr}.sra"
+        try:
+            if not sra.exists():
+                logger.error(f"{srr}: no .sra file after the download")
+                return None
+            check = subprocess.run(["vdb-validate", str(sra)], capture_output=True, text=True)
+            if check.returncode != 0:
+                logger.error(f"{srr}: vdb-validate failed: {check.stderr.strip()[-500:]}")
+                return None
+            stat = subprocess.run(["sra-stat", "--xml", str(sra)], capture_output=True, text=True)
+            run = re.search(r"<Run [^>]*>", stat.stdout)
+            if stat.returncode != 0 or run is None:
+                logger.error(f"{srr}: sra-stat failed: {stat.stderr.strip()[-500:]}")
+                return None
+            counts = {key: int(value) for key, value in re.findall(r'(\w+)="(\d+)"', run.group(0))}
+            info = subprocess.run(["vdb-dump", "--info", str(sra)], capture_output=True, text=True)
+            if PACBIO_HDF5_SCHEMA in info.stdout:
+                pending = self.output_dir / f".{srr}.fastq.gz.pending"
+                dump = subprocess.run(
+                    f"set -o pipefail; {SUBREAD_DUMP} {sra} | pigz -p {self.extraction_threads} > {pending}",
+                    shell=True, executable="/bin/bash", capture_output=True, text=True)
+                if dump.returncode != 0:
+                    logger.error(f"{srr}: subread dump failed: {dump.stderr.strip()[-500:]}")
+                    pending.unlink(missing_ok=True)
+                    return None
+                pending.replace(self.output_dir / f"{srr}.fastq.gz")
+                return (counts["base_count_bio"] - counts.get("base_count_bio_bad", 0)
+                        - counts.get("base_count_bio_filtered", 0), "pacbio_subreads")
+            extract = subprocess.run(
+                ["kingfisher", "extract", "--sra", str(sra), "-f", self.output_format,
+                 "-t", str(self.extraction_threads), "--output-directory", str(self.output_dir)],
+                capture_output=True, text=True)
+            if extract.returncode != 0:
+                logger.error(f"{srr}: extraction failed: {extract.stderr.strip()[-500:]}")
+                return None
+            return counts["base_count_bio"], "fasterq_dump"
+        finally:
+            sra.unlink(missing_ok=True)
+
     def _download_with(self, srr: str, methods: list[str], expected_bases: Optional[int]) -> Optional[Path]:
         """One kingfisher attempt with the given methods, checked; None when it gave no usable download."""
-        cmd = self._build_cmd([srr], methods)
+        ncbi = methods[0] in NCBI_METHODS
+        cmd = self._build_cmd([srr], methods, "sra" if ncbi else None)
         logger.info(f"Downloading {srr}: {' '.join(cmd)}")
 
         ret = subprocess.run(cmd, capture_output=True, text=True)
@@ -129,6 +184,13 @@ class SRADownloader:
         for control in self.output_dir.glob(f"{srr}*.aria2"):
             control.unlink()
 
+        file_bases, written = None, "ena_fastq"
+        if ncbi:
+            extracted = self._extract(srr)
+            if extracted is None:
+                return None
+            file_bases, written = extracted
+
         # Find output file(s)
         ext = self.output_format.replace(".", "*.")
         matches = sorted(self.output_dir.glob(f"{srr}*.{ext}"))
@@ -139,10 +201,9 @@ class SRADownloader:
 
         if matches:
             logger.info(f"  -> {[f.name for f in matches]}")
-            # kingfisher can report success for a file cut short, and SRA gives no checksum: each
-            # file is read to the end once, and its bases must add up to the run's total_bases
-            # (read counts differ from spots for PacBio: empty ZMWs are dropped, some spots hold two
-            # reads). The files stay for inspection; download_status.tsv marks the run failed.
+            # Each file is read to the end once. Its bases must equal what the .sra holds for the
+            # reads written (sra-stat), or for an ENA FASTQ, which has no such count, the metadata's
+            # total_bases. The files stay for inspection; download_status.tsv marks the run.
             reads = bases = 0
             for path in matches:
                 counts = self._count(path)
@@ -150,9 +211,14 @@ class SRADownloader:
                     logger.error(f"Truncated or corrupt download for {srr}: {path.name}")
                     return None
                 reads, bases = reads + counts[0], bases + counts[1]
-            logger.info(f"  {srr}: {reads} reads, {bases} bases")
-            if expected_bases is not None and bases != expected_bases:
-                logger.error(f"{srr}: {bases} bases downloaded, metadata says {expected_bases}")
+            ratio = f"{bases / expected_bases:.4f}" if expected_bases else ""
+            self.base_check[srr] = {"fastq_bases": bases, "file_bases": file_bases if ncbi else "",
+                                    "bases_to_metadata": ratio, "fastq_written": written}
+            logger.info(f"  {srr}: {reads} reads, {bases} bases ({written}); file holds {file_bases}; "
+                        f"to metadata total_bases {ratio or 'unknown'}")
+            wanted = file_bases if ncbi else expected_bases
+            if wanted is not None and bases != wanted:
+                logger.error(f"{srr}: {bases} bases written, {'the .sra holds' if ncbi else 'metadata says'} {wanted}")
                 self.count_mismatch_runs.add(srr)
                 return None
             # A short-read run (in one file or as _1/_2 mates) is refused; long reads split over
@@ -241,6 +307,8 @@ class SRADownloader:
         df["fastq_path"] = paths
         df["download_status"] = statuses
         df["download_method"] = [self.method_used.get(a, "") for a in accessions]
+        for column in ("fastq_written", "fastq_bases", "file_bases", "bases_to_metadata"):
+            df[column] = [self.base_check.get(a, {}).get(column, "") for a in accessions]
 
         ok = sum(1 for s in statuses if s == "ok")
         logger.info(f"Download complete: {ok}/{len(df)} succeeded")
