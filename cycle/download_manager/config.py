@@ -40,6 +40,18 @@ NCBI_METHODS = ("aws-http", "prefetch", "aws-cp", "gcp-cp")
 # bases equalled sra-stat base_count_bio - base_count_bio_bad in 12 of 12 files).
 PACBIO_HDF5_SCHEMA = "NCBI:SRA:PacBio:smrt:db"
 SUBREAD_DUMP = "fastq-dump --table SEQUENCE --split-spot --skip-technical --read-filter pass -Z"
+# fasterq-dump (kingfisher extract) fails on some valid files that fastq-dump reads: BAM-loaded
+# Sequel IIe runs, rc 3 in produce_lookup_files with any thread count or split mode (stage 1,
+# 2026-11-29). fastq-dump with fasterq-dump's default split and technical-read settings is then
+# used; where both work, the two FASTQs are the same byte for byte (panel/v101/identity).
+FASTQ_DUMP = "fastq-dump --split-3 --skip-technical"
+# How each kind of FASTQ was written (download_status.tsv fastq_written -> the tool), for provenance
+FASTQ_TOOLS = {
+    "fasterq_dump": "kingfisher extract: fasterq-dump --threads <n>, then pigz",
+    "fastq_dump": f"{FASTQ_DUMP}, then pigz (fasterq-dump failed)",
+    "pacbio_subreads": f"{SUBREAD_DUMP} | pigz",
+    "ena_fastq": "ENA FASTQ as downloaded",
+}
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
 DEFAULT_EXTRACTION_THREADS = 8

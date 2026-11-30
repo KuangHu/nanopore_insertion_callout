@@ -16,6 +16,7 @@ from .config import (
     DEFAULT_OUTPUT_FORMAT,
     DEFAULT_DOWNLOAD_THREADS,
     DEFAULT_EXTRACTION_THREADS,
+    FASTQ_DUMP,
     LONG_READ_CHECK,
     MIN_LONG_READ,
     NCBI_METHODS,
@@ -160,10 +161,35 @@ class SRADownloader:
                 ["kingfisher", "extract", "--sra", str(sra), "-f", self.output_format,
                  "-t", str(self.extraction_threads), "--output-directory", str(self.output_dir)],
                 capture_output=True, text=True)
-            if extract.returncode != 0:
-                logger.error(f"{srr}: extraction failed: {extract.stderr.strip()[-500:]}")
+            if extract.returncode == 0:
+                return counts["base_count_bio"], "fasterq_dump"
+            logger.error(f"{srr}: extraction failed: {extract.stderr.strip()[-500:]}")
+            # fastq-dump next (config.FASTQ_DUMP), compressed as kingfisher does; first the failed
+            # attempt's files go
+            for partial in [*self.output_dir.glob(f"{srr}*.fastq*"), *self.output_dir.glob("fasterq.tmp.*")]:
+                if partial.is_dir():
+                    shutil.rmtree(partial)
+                else:
+                    partial.unlink()
+            dump = subprocess.run([*FASTQ_DUMP.split(), str(sra)], cwd=self.output_dir, capture_output=True, text=True)
+            written = sorted(self.output_dir.glob(f"{srr}*.fastq"))
+            if dump.returncode != 0 or not written:
+                logger.error(f"{srr}: fastq-dump failed too: {dump.stderr.strip()[-500:]}")
+                for path in written:
+                    path.unlink()
                 return None
-            return counts["base_count_bio"], "fasterq_dump"
+            for path in written:
+                pending = self.output_dir / f".{path.name}.gz.pending"
+                packed = subprocess.run(f"pigz -c -p {self.extraction_threads} {path} > {pending}",
+                                        shell=True, executable="/bin/bash", capture_output=True, text=True)
+                if packed.returncode != 0:
+                    logger.error(f"{srr}: pigz failed: {packed.stderr.strip()[-500:]}")
+                    pending.unlink(missing_ok=True)
+                    return None
+                pending.replace(self.output_dir / f"{path.name}.gz")
+                path.unlink()
+            logger.info(f"{srr}: fasterq-dump failed; FASTQ written by fastq-dump")
+            return counts["base_count_bio"], "fastq_dump"
         finally:
             sra.unlink(missing_ok=True)
 

@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 import pysam
 from cycle.download_manager import SRADownloader
+from cycle.download_manager.config import FASTQ_TOOLS
 from cycle.preprocess import ReferenceGenomeResolver, Aligner, ISReferenceBuilder, TldrRunner, SnifflesRunner
 from cycle.preprocess.aligner import pick_preset
 from cycle.preprocess.config import (
@@ -402,6 +403,11 @@ def main():
         status_path = Path(args.fastq_dir) / "download_status.tsv"
         result_df.to_csv(status_path, sep="\t", index=False)
         logger.info(f"Download status saved to {status_path}")
+        # per run: how it was downloaded and which tool wrote its FASTQ
+        write_provenance([args.fastq_dir], "download", vars(args), {"runs": {
+            row["srr_accession"]: {"download_status": row.get("download_status", ""), "download_method": row.get("download_method", ""),
+                                   "fastq_written": row.get("fastq_written", ""), "fastq_tool": FASTQ_TOOLS.get(row.get("fastq_written", ""), "")}
+            for _, row in result_df.iterrows()}})
 
         ok = (result_df["download_status"] == "ok").sum()
         logger.info(f"Downloaded {ok}/{len(result_df)} samples")
