@@ -112,6 +112,17 @@ class TestEvidenceSlice(unittest.TestCase):
         self.assertEqual((info["preset"], info["n_reads"], info["read_n50"]), ("map-ont", 13, 100))
         self.assertTrue(vcf_kept)
 
+    def test_a_subread_as_long_as_the_aligned_one_is_kept(self):
+        # The subreads of a ZMW share one name and can share a length; only one of them was aligned
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = SliceFixture(Path(tmp))
+            fx.fastq.insert(4, ("z", REF[22000:22100], quality(100, 97)))
+            with gzip.open(Path(tmp) / "r.fastq.gz", "wt") as handle:
+                handle.write("".join(f"@{n} c\n{s}\n+\n{q}\n" for n, s, q in fx.fastq))
+            fx.run()
+            restored = fx.restored()
+        self.assertEqual(restored, sorted(r for r in fx.fastq if r[0] not in ("far", "u")))
+
     def test_cap_keeps_junction_reads_and_at_most_cap_others(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = SliceFixture(Path(tmp))

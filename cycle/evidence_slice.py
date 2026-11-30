@@ -161,6 +161,15 @@ def junction_reads(sample_id: str, table: Path | None, circle_dir: Path | None,
 COMPLEMENT = str.maketrans("ACGTNRYKMSWBDHVacgtnrykmswbdhv", "TGCANYRMKSWVHDBtgcanyrmkswvhdb")  # IUPAC codes too
 
 
+def _own_strand(read) -> tuple[str, str, str]:
+    """(name, bases, qualities) of an alignment record, turned back to the read's own strand."""
+    seq = read.query_sequence or ""
+    qual = pysam.array_to_qualitystring(read.query_qualities) if read.query_qualities is not None else ""
+    if read.is_reverse:
+        seq, qual = seq.translate(COMPLEMENT)[::-1], qual[::-1]
+    return read.query_name, seq, qual
+
+
 def restore_fastq(cram: Path, reference: Path | None = None):
     """The slice's reads as (name, bases, qualities), in the CRAM's order: every primary and
     unmapped record, turned back to the read's own strand."""
@@ -168,11 +177,7 @@ def restore_fastq(cram: Path, reference: Path | None = None):
         for read in handle.fetch(until_eof=True):
             if read.is_secondary or read.is_supplementary:
                 continue
-            seq = read.query_sequence or ""
-            qual = pysam.array_to_qualitystring(read.query_qualities) if read.query_qualities is not None else ""
-            if read.is_reverse:
-                seq, qual = seq.translate(COMPLEMENT)[::-1], qual[::-1]
-            yield read.query_name, seq, qual
+            yield _own_strand(read)
 
 
 def _digest(records) -> str:
@@ -325,9 +330,11 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
                 kept_records.append((name, seq, qual.translate(BIN_TABLE) if binned else qual))
 
     # Genome records of the kept reads; kept FASTQ records without a primary genome record
-    # (unmapped there, or another subread of the same ZMW) become unmapped records
+    # (unmapped there, or another subread of the same ZMW) become unmapped records. A FASTQ record
+    # is matched to a primary record by its bases and qualities: the subreads of a ZMW share one
+    # name and often one length, and only one of them (the median) was aligned.
     pending_bam = Path(os.environ.get("CYCLE_TMP") or out_dir) / f".{sample_id}.slice.unsorted.bam"
-    primary: dict[str, list[int]] = defaultdict(list)
+    primary: dict[str, list[str]] = defaultdict(list)
     with pysam.AlignmentFile(str(genome_bam)) as bam, pysam.AlignmentFile(str(pending_bam), "wb", template=bam) as sink:
         for read in bam.fetch(until_eof=True):
             if read.query_name not in keep or read.is_secondary:
@@ -336,11 +343,12 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
                 read.query_qualities = pysam.qualitystring_to_array(
                     pysam.array_to_qualitystring(read.query_qualities).translate(BIN_TABLE))
             if not read.is_supplementary:
-                primary[read.query_name].append(read.query_length)
+                primary[read.query_name].append(_digest([_own_strand(read)]))
             sink.write(read)
         for name, seq, qual in kept_records:
-            if len(seq) in primary.get(name, []):
-                primary[name].remove(len(seq))
+            digest = _digest([(name, seq, qual)])
+            if digest in primary.get(name, []):
+                primary[name].remove(digest)
                 continue
             record = pysam.AlignedSegment(sink.header)
             record.query_name, record.query_sequence, record.flag = name, seq, 4
