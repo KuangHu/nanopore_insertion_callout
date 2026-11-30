@@ -25,6 +25,12 @@ which every step after Sniffles can be rerun (``samtools fastq`` gives back the 
                                tail-head (clipped too), multi-pass, partial-circle,
                                genome-head (genome->element) and tail-genome (element->genome)
                                read counts, site depth and empty-site reads (FULL_DEPTH_FIELDS)
+  <sample>.site_reads.tsv.gz   the site read ledger, from the same full data: one row per read behind
+                               each of those counts (LEDGER_CLASSES) with the read's position in the
+                               FASTQ, its strand and the start and end of the alignment it was counted
+                               on, plus a row per record; ``counts_from_site_reads`` gives the counts
+                               back from it alone (checked; the result is in the summary). It never
+                               fails a slice.
   provenance_evidence_slice.json
 
 The reads come back with ``restore_fastq`` (scripts/slice_to_fastq.py), not ``samtools fastq``:
@@ -247,6 +253,109 @@ def write_full_depth_counts(rows: list[dict], path: Path) -> None:
     path.write_text(text)
 
 
+# Site read ledger: one row per read behind each full-depth count. Classes and the count each
+# makes up; the circle classes are summed over the copies of an element (records with n_copies
+# >= 2 share one element_group), as the formatter sums them.
+LEDGER_CLASSES = {"tail_head": "n_tail_head_reads", "tail_head_clipped": "n_tail_head_clipped_reads",
+                  "multipass_circle": "n_multipass_circle_reads", "genome_head": "n_genome_head_reads",
+                  "tail_genome": "n_tail_genome_reads", "partial_circle": "n_partial_circle_reads",
+                  "site": "site_depth", "empty_site": "n_empty_site_reads"}
+POOLED_CLASSES = {"tail_head", "tail_head_clipped", "multipass_circle", "genome_head", "tail_genome"}
+LEDGER_COLUMNS = ["is_id", "element_group", "class", "read_position", "strand", "start", "end"]
+
+
+def site_read_rows(records: Path | None, genome_bam: Path, circle_dir: Path | None, partial_dir: Path | None,
+                   sample_id: str) -> list[list]:
+    """Per record, the reads behind its full-depth counts as [is_id, element_group, class, read name,
+    strand, start, end], plus one "record" row per record. Coordinates are those of the alignment
+    the read was counted on: the circle bait (circle classes), the element reference (partial
+    circles, the span of the read's alignments on the back-jump's strand), the genome (site and
+    empty-site reads, primary alignment). element_group is set only for records whose circle
+    counts are summed over copies."""
+    recs = json.loads(Path(records).read_text()) if records and Path(records).exists() else []
+    circle = defaultdict(list)  # is_uuid -> [class, read, strand, start, end]
+    path = Path(circle_dir) / f"{sample_id}_circle_reads.tsv" if circle_dir else None
+    if path and path.exists():
+        with open(path) as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                if row.get("is_uuid"):
+                    circle[row["is_uuid"]].append([row["junction_type"], row["read_id"], row["strand"],
+                                                   int(row["alignment_start"]), int(row["alignment_end"])])
+    partial = defaultdict(list)  # is_id -> (read, circle_start)
+    path = Path(partial_dir) / f"{sample_id}_partial_circle_reads.tsv" if partial_dir else None
+    if path and path.exists():
+        with open(path) as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                partial[row["is_id"]].append((row["read_name"], int(row["circle_start"])))
+    spans = defaultdict(list)  # (read, element) -> (strand, start, end) of its alignments there
+    path = Path(partial_dir) / f"{sample_id}.partial.nsorted.bam" if partial_dir else None
+    wanted = {(read, is_id) for is_id, reads in partial.items() for read, _ in reads}
+    if path and path.exists() and wanted:
+        with pysam.AlignmentFile(str(path), check_sq=False) as bam:
+            for read in bam.fetch(until_eof=True):
+                if not read.is_unmapped and not read.is_secondary and (read.query_name, read.reference_name) in wanted:
+                    spans[(read.query_name, read.reference_name)].append(
+                        ("-" if read.is_reverse else "+", read.reference_start, read.reference_end))
+    rows = []
+    with pysam.AlignmentFile(str(genome_bam)) as bam:
+        for rec in recs:
+            is_id = rec["is_id"]
+            group = (rec.get("element_group") or "") if (rec.get("n_copies") or 1) >= 2 else ""
+            rows.append([is_id, group, "record", "", "", "", ""])
+            rows += [[is_id, group, *r] for r in circle.get(is_id, []) if r[0] in POOLED_CLASSES]
+            first_jump = {}  # a read is counted once per record: its first back-jump
+            for name, circle_start in sorted(partial.get(is_id, [])):
+                first_jump.setdefault(name, circle_start)
+            for name, circle_start in sorted(first_jump.items()):
+                found = spans.get((name, is_id), [])
+                strand = next((s for s, start, _ in found if start == circle_start), ".")
+                on_strand = [(start, end) for s, start, end in found if s == strand]
+                rows.append([is_id, group, "partial_circle", name, strand,
+                             min((a for a, _ in on_strand), default=circle_start), max((b for _, b in on_strand), default=circle_start)])
+            site = rec.get("insertion_site") or {}
+            if site.get("contig") in bam.references:
+                lo, hi = sorted((int(site["pos_5p"]), int(site["pos_3p"])))
+                for read in bam.fetch(site["contig"], max(0, lo - 1), hi):
+                    if read.is_unmapped or read.is_secondary or read.is_supplementary:
+                        continue
+                    row = [read.query_name, "-" if read.is_reverse else "+", read.reference_start, read.reference_end]
+                    rows.append([is_id, group, "site", *row])
+                    a, b = lo - EMPTY_SITE_FLANK, hi + EMPTY_SITE_FLANK
+                    if read.reference_start <= a and read.reference_end >= b and not _indel_within(read, a, b):
+                        rows.append([is_id, group, "empty_site", *row])
+    return rows
+
+
+def write_site_reads(rows: list[list], positions: dict[str, int], path: Path) -> None:
+    """Write the ledger (gzip, no timestamp, so equal tables give equal files) with each read as its
+    position in the FASTQ; one already there must hold the same table (it is never replaced)."""
+    text = "\t".join(LEDGER_COLUMNS) + "\n" + "".join(
+        "\t".join(str(x) for x in (r[0], r[1], r[2], positions.get(r[3], ""), *r[4:])) + "\n" for r in rows)
+    if path.exists():
+        if gzip.decompress(path.read_bytes()).decode() != text:
+            raise RuntimeError(f"{path} exists with other rows; the site read ledger is never replaced")
+        return
+    pending = path.with_name(f".{path.name}.pending")
+    with open(pending, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as sink:
+        sink.write(text.encode())
+    pending.replace(path)
+
+
+def counts_from_site_reads(path: Path) -> dict[str, dict[str, int]]:
+    """The full-depth counts (FULL_DEPTH_FIELDS) of every record, from the ledger alone."""
+    rows = defaultdict(int)  # (is_id or element group, class) -> reads
+    group_of = {}
+    with gzip.open(path, "rt") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            if row["class"] == "record":
+                group_of[row["is_id"]] = row["element_group"]
+                continue
+            pooled = row["class"] in POOLED_CLASSES and row["element_group"]
+            rows[(row["element_group"] if pooled else row["is_id"], row["class"])] += 1
+    return {is_id: {field: rows[((group if cls in POOLED_CLASSES and group else is_id), cls)]
+                    for cls, field in LEDGER_CLASSES.items()} for is_id, group in group_of.items()}
+
+
 def attach_counts(records_dir: Path, slice_dir: Path, sample_id: str, basis: dict) -> int:
     """Copy the slice's full-depth counts into the sample's record files as ``full_depth_counts``
     and set ``counts_basis``; returns the number of records given counts. A record whose existing
@@ -310,8 +419,17 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
     window_kept = _capped(by_window, cap, always)
     element_kept = _capped(by_element, cap, always)
     keep = always | boundary_kept | window_kept | element_kept
+    # The site read ledger is an addition: it never fails a slice. Whether it gives back the
+    # full-depth counts, and any error, go into the summary.
+    ledger_error = ""
+    try:
+        ledger = site_read_rows(records, genome_bam, circle_dir, partial_dir, sample_id)
+    except Exception as exc:
+        ledger, ledger_error = [], f"{type(exc).__name__}: {exc}"
+    ledger_names = {row[3] for row in ledger if row[3]}
+    occurrences = defaultdict(list)  # ledger read -> (length, md5 of bases, position) of the FASTQ records so named
 
-    # FASTQ pass: the kept records, and read statistics of the whole run
+    # FASTQ pass: the kept records, the positions of the ledger's reads, and read statistics of the whole run
     binned = bin_qualities and "map-ont" in preset
     kept_records, read_lengths, mean_q = [], [], Counter()
     opener = gzip.open if str(fastq).endswith(".gz") else open
@@ -328,6 +446,12 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
             name = head[1:].split(None, 1)[0]
             if name in keep:
                 kept_records.append((name, seq, qual.translate(BIN_TABLE) if binned else qual))
+            if name in ledger_names:
+                occurrences[name].append((len(seq), hashlib.md5(seq.encode()).digest(), len(read_lengths)))
+    # A name several FASTQ records share (CLR subreads of one ZMW) stands for the one the pipeline
+    # aligned: the median by (length, md5 of bases, position), as in aligner.one_read_per_zmw
+    positions = {name: sorted(found)[len(found) // 2][2] for name, found in occurrences.items()}
+    unplaced = ledger_names - set(positions)  # written with no position
 
     # Genome records of the kept reads; kept FASTQ records without a primary genome record
     # (unmapped there, or another subread of the same ZMW) become unmapped records. A FASTQ record
@@ -368,8 +492,17 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
     tmp_cram.replace(cram)
     subprocess.run(["samtools", "index", str(cram)], check=True)
     md5 = hashlib.md5(cram.read_bytes()).hexdigest()
-    write_full_depth_counts(full_depth_counts(records, genome_bam, partial_dir, sample_id),
-                            out_dir / f"{sample_id}.full_depth_counts.tsv")
+    counts = full_depth_counts(records, genome_bam, partial_dir, sample_id)
+    write_full_depth_counts(counts, out_dir / f"{sample_id}.full_depth_counts.tsv")
+    ledger_path = out_dir / f"{sample_id}.site_reads.tsv.gz"
+    reproduces = False
+    if not ledger_error:
+        try:
+            write_site_reads(ledger, positions, ledger_path)
+            # the ledger alone should give back every full-depth count
+            reproduces = counts_from_site_reads(ledger_path) == {r["is_id"]: {f: r[f] for f in FULL_DEPTH_FIELDS} for r in counts}
+        except Exception as exc:
+            ledger_error = f"{type(exc).__name__}: {exc}"
 
     vcf_out = out_dir / f"{sample_id}.sniffles.vcf.gz"
     with open(vcf, "rb") as source, gzip.open(vcf_out, "wb") as sink:
@@ -400,6 +533,11 @@ def make_slice(sample_id: str, fastq: Path, genome_bam: Path, reference: Path, v
         "cram_bytes": cram.stat().st_size,
         "cram_md5": md5,
         "vcf_gz_bytes": vcf_out.stat().st_size,
+        "site_read_rows": sum(row[2] != "record" for row in ledger),
+        "site_reads_bytes": ledger_path.stat().st_size if ledger_path.exists() else 0,
+        "site_reads_unplaced": len(unplaced),
+        "site_reads_give_counts": reproduces,
+        "site_reads_error": ledger_error,
     }
     (out_dir / f"{sample_id}.evidence.json").write_text(json.dumps(info, indent=2))
     return info
