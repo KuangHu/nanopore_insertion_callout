@@ -50,8 +50,14 @@ def main() -> None:
 
     with open(args.sample_list, newline="") as handle:
         samples = [row["srr_accession"] for row in csv.DictReader(handle, delimiter="\t")]
-    with open(Path(args.align_dir) / "alignment_status.tsv", newline="") as handle:
-        reference = {row["sample_id"]: row["reference"] for row in csv.DictReader(handle, delimiter="\t")}
+    # The align step writes alignment_status.tsv only when it aligned a sample; without it every sample lacks inputs
+    status = Path(args.align_dir) / "alignment_status.tsv"
+    reference = {}
+    if status.exists():
+        with open(status, newline="") as handle:
+            reference = {row["sample_id"]: row["reference"] for row in csv.DictReader(handle, delimiter="\t")}
+    else:
+        logger.warning(f"{status} not found: no sample of this list was aligned")
     jobs, failed = {}, []
     with ProcessPoolExecutor(max_workers=args.parallel) as pool:
         for sid in samples:

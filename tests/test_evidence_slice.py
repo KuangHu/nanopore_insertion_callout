@@ -319,5 +319,26 @@ class TestFailedSampleRetention(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
 
 
+class TestNoAlignedSample(unittest.TestCase):
+    def test_a_list_whose_downloads_all_failed_lists_every_sample_as_failed_without_a_traceback(self):
+        # tier 1a t1a_0131: no run downloaded, so the align step wrote no alignment_status.tsv
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for d in ("fq", "align", "sniffles", "circle", "partial", "fmt"):
+                (tmp / d).mkdir()
+            (tmp / "samples.tsv").write_text("srr_accession\nE1\nE2\n")
+            result = subprocess.run([sys.executable, str(ROOT / "scripts" / "run_evidence_slice.py"),
+                                     "--sample-list", str(tmp / "samples.tsv"), "--fastq-dir", str(tmp / "fq"),
+                                     "--align-dir", str(tmp / "align"), "--sniffles-dir", str(tmp / "sniffles"),
+                                     "--circle-dir", str(tmp / "circle"), "--partial-dir", str(tmp / "partial"),
+                                     "--formatter-dir", str(tmp / "fmt"), "--out-dir", str(tmp / "slices")],
+                                    capture_output=True, text=True)
+            with open(tmp / "slices" / "slice_failed.tsv") as handle:
+                failed = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual([(r["sample_id"], r["reason"]) for r in failed], [("E1", "inputs missing"), ("E2", "inputs missing")])
+
+
 if __name__ == "__main__":
     unittest.main()
