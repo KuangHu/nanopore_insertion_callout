@@ -21,6 +21,11 @@ from .config import DEFAULT_ALIGNMENT_DIR
 logger = logging.getLogger(__name__)
 
 MERGE_DISTANCE = 10  # bp; insertion calls closer than this are one site
+# Sniffles (one thread) takes about 20 s per GB of BAM: at most 58 s in 340 timed stage 1 and tier 1a samples, and
+# 58-59 s for four 13-19 GB PacBio CLR BAMs at about 5,000x that hit the old fixed 600 s limit (744-1,118 s). The limit
+# grows with the BAM: 300 s per GB, at least 600 s. A timed-out run still fails the sample.
+SNIFFLES_SECONDS_PER_BAM_GB = 300
+SNIFFLES_MIN_TIMEOUT = 600
 
 
 class SnifflesRunner:
@@ -109,9 +114,11 @@ class SnifflesRunner:
                 logger.info(f"  {sample_id} - rerunning Sniffles (existing VCF empty or made with other options)")
 
         if not skip_existing:
+            bam_gb = Path(bam).stat().st_size / 1e9 if Path(bam).exists() else 0
+            timeout = max(SNIFFLES_MIN_TIMEOUT, round(SNIFFLES_SECONDS_PER_BAM_GB * bam_gb))
             try:
                 ret = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=600,
+                    cmd, capture_output=True, text=True, timeout=timeout,
                     cwd=str(sample_dir),
                 )
                 if ret.returncode != 0:
@@ -120,7 +127,7 @@ class SnifflesRunner:
                     pending_vcf.unlink(missing_ok=True)
                     return None
             except subprocess.TimeoutExpired:
-                logger.warning(f"Sniffles2 timed out for {sample_id}")
+                logger.warning(f"Sniffles2 timed out for {sample_id} after {timeout} s (limit for a {bam_gb:.1f} GB BAM)")
                 pending_vcf.unlink(missing_ok=True)
                 return None
             pending_vcf.replace(vcf_path)
