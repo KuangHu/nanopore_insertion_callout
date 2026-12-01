@@ -68,6 +68,22 @@ class TestChunkStatus(unittest.TestCase):
             self.assertEqual(gate("--last-step", "partial"), 1)
             self.assertEqual(gate("--first-step", "circle", "--last-step", "partial"), 0)
 
+    def test_long_field(self):
+        """A circle summary field above csv's default limit (131,072 characters) is read, not a crash."""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp)
+            write(c / "samples.tsv", "srr_accession\nS\n")
+            write(c / "alignments/alignment_status.tsv", "sample_id\tstatus\tmapping_rate\nS\tok\t0.9\n")
+            write(c / "alignments/S.sorted.bam", "x")
+            write(c / "sniffles_output/S/S.table.txt", "UUID\n")
+            write(c / "circle_output/S/S_circle_summary.tsv", "is_uuid\tsupport_read_ids\nu1\t" + ",".join(["read"] * 40000) + "\n")
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/chunk_status.py"), "--sample-list", str(c / "samples.tsv"),
+                                     "--chunk-dir", str(c), "--last-step", "format"], capture_output=True, text=True)
+            table = {r["sample_id"]: r for r in csv.DictReader(open(c / "sample_status.tsv"), delimiter="\t")}
+        self.assertGreater(len(",".join(["read"] * 40000)), 131072)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual((result.returncode, table["S"]["status"], table["S"]["failed_step"]), (1, "failed", "format"))
+
 
 if __name__ == "__main__":
     unittest.main()

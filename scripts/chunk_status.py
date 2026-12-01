@@ -40,6 +40,8 @@ STEPS = ["download", "align", "sniffles", "circle", "format", "orf", "evidence",
 STEP_DIRS = {"download": "sra_downloads", "align": "alignments", "sniffles": "sniffles_output",
              "circle": "circle_output", "format": "is_formatter_output", "partial": "partial_circle_output",
              "slice": "evidence_slices"}
+# a circle summary's support_read_ids can pass csv's default field limit (131,072 characters)
+csv.field_size_limit(2 ** 31 - 1)
 MEMORY = re.compile(r"SIGKILL|SIGPIPE|Signals\.SIGKILL|out of memory|oom[-_ ]kill|MemoryError|Cannot allocate memory|"
                     r"exit status -9|exit status 137|\bKilled\b", re.IGNORECASE)
 
