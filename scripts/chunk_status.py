@@ -14,12 +14,14 @@ its failed_samples.tsv count as failed there. A sample is
             needs no formatter, annotation or partial-circle output)
   excluded  a metagenome run, refused at download as short reads, or its reference was refused
             as too large (sra_downloads/ and alignments/excluded_samples.tsv)
-  failed    the first step without its output is named, with the reason
+  failed    the first step without its output is named, with the reason. A circle or partial-circle
+            mapping stopped at its time limit (cycle/utils.py mapping_time_limit) leaves MAPPING_TIME
+            in the sample's step folder; its text, "mapping time: ...", is the reason
 
 ``memory`` is yes when the logs show the sample's step was killed (SIGKILL, SIGPIPE from a killed
-pipe partner, out of memory): such failures are retried once with more memory. ``flag`` is
-reference_mismatch when fewer than --min-mapping-rate of the sample's primary reads aligned to its
-reference (panel: median 0.92; the four samples under 0.05 were a metagenome, two runs labelled
+pipe partner, out of memory): such failures are retried once with more memory. A mapping-time
+failure is never one: more memory would not shorten the mapping. ``flag`` is reference_mismatch
+when fewer than --min-mapping-rate of the sample's primary reads aligned to its reference (panel: median 0.92; the four samples under 0.05 were a metagenome, two runs labelled
 "bacterium" and a likely mislabelled run; PacBio RS runs sit at 0.08-0.45 because many ZMWs give
 only short unmappable subreads). The table is written to --out; the script exits 1 when any sample
 failed. --first-step and --last-step check only the steps between them (STEPS order): a release-
@@ -35,6 +37,9 @@ import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cycle.utils import MAPPING_TIME
 
 STEPS = ["download", "align", "sniffles", "circle", "format", "orf", "evidence", "guide", "partial", "slice"]
 STEP_DIRS = {"download": "sra_downloads", "align": "alignments", "sniffles": "sniffles_output",
@@ -91,10 +96,12 @@ def sample_status(sid: str, chunk: Path, listed_failed: dict, steps: list[str] =
     for step, missing, reason in checks:
         if step not in steps:
             continue
-        if sid in listed_failed.get(step, set()):
-            return "failed", step, f"listed as failed by the {step} step"
-        if missing():
-            return "failed", step, reason
+        listed = sid in listed_failed.get(step, set())
+        if listed or missing():
+            marker = chunk / STEP_DIRS.get(step, "") / sid / MAPPING_TIME
+            if step in ("circle", "partial") and marker.exists():
+                return "failed", step, marker.read_text().strip()
+            return "failed", step, f"listed as failed by the {step} step" if listed else reason
     return "done", "", ""
 
 
@@ -119,7 +126,8 @@ def main() -> None:
     table = []
     for sid in samples:
         status, step, reason = sample_status(sid, chunk, listed_failed, steps)
-        memory = status == "failed" and any(sid in line and MEMORY.search(line) for line in log_lines)
+        memory = status == "failed" and not reason.startswith("mapping time") \
+            and any(sid in line and MEMORY.search(line) for line in log_lines)
         low = rate.get(sid) not in (None, "") and float(rate[sid]) < args.min_mapping_rate
         table.append({"sample_id": sid, "status": status, "failed_step": step, "reason": reason,
                       "memory": "yes" if memory else "no", "mapping_rate": rate.get(sid, ""),

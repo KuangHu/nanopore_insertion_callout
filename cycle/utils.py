@@ -12,6 +12,28 @@ def sort_temp(name: str) -> list[str]:
     return ["-T", str(Path(tmp) / f"{name}.sort")] if tmp else []
 
 
+# Time limit for mapping one sample's reads in the circle and partial-circle steps. Over stage 1 and
+# tier 1a (5,854 samples) mapping took a median 1.2 min per Gb and 29 min per Gb at the 99.9th percentile;
+# two runs whose baits carry long microsatellites took 4 and 10 h. The limit ends those two only.
+MAPPING_TIME_FLOOR = 90 * 60
+MAPPING_TIME_PER_GB = 30 * 60
+# Written into the sample's step folder when its mapping hit the limit; holds the reason for the status table
+MAPPING_TIME = "MAPPING_TIME"
+
+
+def mapping_time_limit(total_bases, fastq: str | Path) -> int:
+    """Seconds allowed for mapping one sample's reads: 90 min, or 30 min per Gb when that is more. The size
+    is the run's total_bases from the sample list; without it (a list with no such column, an empty value)
+    the FASTQ's size in GB stands in."""
+    try:
+        gb = float(total_bases) / 1e9
+    except (TypeError, ValueError):
+        gb = 0.0
+    if not gb > 0:  # also NaN
+        gb = Path(fastq).stat().st_size / 1e9
+    return max(MAPPING_TIME_FLOOR, round(MAPPING_TIME_PER_GB * gb))
+
+
 def slugify(name: str) -> str:
     """Convert organism name to a filesystem-safe slug."""
     slug = name.lower().strip()

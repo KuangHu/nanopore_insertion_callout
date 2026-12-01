@@ -23,7 +23,7 @@ import pysam
 from ..preprocess.aligner import one_read_per_zmw
 from ..processes import run_checked_pipe
 
-from ..utils import find_fastq, sort_temp
+from ..utils import MAPPING_TIME, find_fastq, mapping_time_limit, sort_temp
 from .config import (
     DEFAULT_BOUNDARY_TOLERANCE,
     DEFAULT_MAX_TARGET_DUPLICATION,
@@ -234,16 +234,20 @@ class CircleFinder:
         return junction_map
 
     def _map_reads(
-        self, fastq: Path, bait_fasta: Path, output_bam: Path,
+        self, fastq: Path, bait_fasta: Path, output_bam: Path, timeout: int | None = None,
     ) -> Optional[Path]:
         """Map reads to the bait reference with minimap2.
 
         Uses ``--secondary=no`` so each read maps to its best bait target only.
-        Pipes minimap2 directly into samtools sort (no intermediate SAM).
+        Pipes minimap2 directly into samtools sort (no intermediate SAM). A mapping
+        still running after ``timeout`` seconds is stopped: no BAM, and the reason
+        goes into MAPPING_TIME beside it for the chunk's status table.
         """
         fastq = Path(fastq)
         output_bam = Path(output_bam)
         pending_bam = output_bam.with_name(f".{output_bam.stem}.pending.bam")
+        marker = output_bam.parent / MAPPING_TIME
+        marker.unlink(missing_ok=True)
 
         if output_bam.exists() and Path(str(output_bam) + ".bai").exists():
             logger.info(f"BAM exists: {output_bam}")
@@ -269,13 +273,17 @@ class CircleFinder:
 
         logger.info(f"Mapping {fastq.name} -> {output_bam.name}")
         try:
-            run_checked_pipe(mm2_cmd, sort_cmd)
+            run_checked_pipe(mm2_cmd, sort_cmd, timeout=timeout)
             subprocess.run(
                 ["samtools", "index", str(pending_bam)],
                 capture_output=True, text=True, check=True,
             )
             pending_bam.replace(output_bam)
             Path(str(pending_bam) + ".bai").replace(Path(str(output_bam) + ".bai"))
+        except subprocess.TimeoutExpired:
+            logger.warning(f"Circle mapping of {fastq.name} stopped at its time limit of {timeout} s")
+            marker.write_text(f"mapping time: circle mapping stopped at its limit of {timeout} s\n")
+            return None
         except Exception as exc:
             logger.error(f"Mapping pipeline failed: {exc}; {getattr(exc, 'stderr', '')}")
             return None
@@ -634,6 +642,7 @@ class CircleFinder:
         ref_fasta: Path | None = None,
         trim_duplication: bool = False,
         platform: str = "",
+        map_timeout: int | None = None,
     ) -> Optional[Path]:
         """Run circle detection for one sample.
 
@@ -645,6 +654,7 @@ class CircleFinder:
             trim_duplication: Cut a target site duplication seen in the junction
                 reads out of the consensus. Only safe when the consensus is accurate.
             platform: The run's platform; PACBIO_SMRT runs are mapped with one read per ZMW.
+            map_timeout: Seconds allowed for mapping the reads to the baits (utils.mapping_time_limit).
 
         Returns:
             Path to the sample output directory, or ``None`` on failure.
@@ -678,7 +688,7 @@ class CircleFinder:
                 reads = chosen
                 logger.info(f"{sample_id}: mapping the median-length subread of each ZMW, {n_out}/{n_in} reads")
         try:
-            bam = self._map_reads(reads, bait_path, bam_path)
+            bam = self._map_reads(reads, bait_path, bam_path, map_timeout)
         finally:
             if reads != Path(fastq_path):
                 reads.unlink(missing_ok=True)
@@ -739,7 +749,7 @@ class CircleFinder:
         results: dict[str, Optional[Path]] = {}
 
         # Collect tasks
-        tasks: list[tuple[str, Path, Path, Path | None, bool]] = []
+        tasks: list[tuple[str, Path, Path, Path | None, bool, str, int]] = []
         for _, row in metadata.iterrows():
             sid = row[accession_col]
             table_path = tldr_results.get(sid)
@@ -763,12 +773,12 @@ class CircleFinder:
             # Nanopore consensus sequences are too rough to cut by a few bases.
             platform = row.get("platform") or ""
             trim = platform == "PACBIO_SMRT"
-            tasks.append((sid, fq, table_path, ref_fasta, trim, platform))
+            tasks.append((sid, fq, table_path, ref_fasta, trim, platform, mapping_time_limit(row.get("total_bases"), fq)))
 
         logger.info(f"Running circle detection for {len(tasks)} samples")
 
         if parallel <= 1:
-            for sid, fq, table_path, ref_fasta, trim, platform in tasks:
+            for sid, fq, table_path, ref_fasta, trim, platform, limit in tasks:
                 try:
                     out = self.run_sample(
                         tldr_table=table_path,
@@ -777,6 +787,7 @@ class CircleFinder:
                         ref_fasta=ref_fasta,
                         trim_duplication=trim,
                         platform=platform,
+                        map_timeout=limit,
                     )
                     results[sid] = out
                 except Exception as exc:
@@ -788,7 +799,7 @@ class CircleFinder:
             logger.info(f"Running {len(tasks)} samples with {parallel} in parallel")
             with ProcessPoolExecutor(max_workers=parallel) as pool:
                 futures = {}
-                for sid, fq, table_path, ref_fasta, trim, platform in tasks:
+                for sid, fq, table_path, ref_fasta, trim, platform, limit in tasks:
                     fut = pool.submit(
                         _run_circle_worker,
                         sample_id=sid,
@@ -797,6 +808,7 @@ class CircleFinder:
                         ref_fasta=ref_fasta,
                         trim_duplication=trim,
                         platform=platform,
+                        map_timeout=limit,
                         output_dir=self.output_dir,
                         threads=self.threads,
                         sort_memory=self.sort_memory,
@@ -842,6 +854,7 @@ def _run_circle_worker(
     flank_length: int | None = None,  # deprecated, ignored
     trim_duplication: bool = False,
     platform: str = "",
+    map_timeout: int | None = None,
 ) -> Optional[Path]:
     """Standalone worker function for parallel circle detection."""
     finder = CircleFinder(
@@ -860,6 +873,7 @@ def _run_circle_worker(
         ref_fasta=ref_fasta,
         trim_duplication=trim_duplication,
         platform=platform,
+        map_timeout=map_timeout,
     )
 
 

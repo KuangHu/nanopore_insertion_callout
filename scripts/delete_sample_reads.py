@@ -13,10 +13,12 @@ BAM (with indexes). What happens to them depends on the chunk gate's status (scr
   done      deleted only when <slice-dir>/<sample>/SLICE_OK exists, the CRAM's md5 equals the one
             recorded there, and the CRAM still gives the number of reads recorded when it was written
             (samtools view -c, primary and unmapped records); otherwise kept
-  failed    the first --keep-failed-n failures of each step across the run keep everything: the
-            large files move to <keep-failed-dir>/<step>/<sample>/ (the slot is taken with an atomic
-            mkdir, so concurrent chunks never take more than N). Later failures lose the large files;
-            logs, the status table and the small outputs stay.
+  failed    a circle or partial-circle mapping stopped at its time limit (reason "mapping time: ...")
+            still has its slice: handled as done. Other failures: the first --keep-failed-n of each
+            step across the run keep everything: the large files move to
+            <keep-failed-dir>/<step>/<sample>/ (the slot is taken with an atomic mkdir, so concurrent
+            chunks never take more than N). Later failures lose the large files; logs, the status
+            table and the small outputs stay.
   excluded  (short reads) the reads are deleted
   no status (or no --status given) treated as done
 
@@ -81,7 +83,8 @@ def main() -> None:
                                        (Path(args.partial_dir) / sample, f"{sample}.partial.nsorted.bam*")):
                 targets += sorted(Path(directory).glob(pattern))
             state = status.get(sample, {"status": "done"})
-            if state["status"] == "done":
+            if state["status"] == "done" or (state["status"] == "failed"
+                                             and (state.get("reason") or "").startswith("mapping time")):
                 reason = check(sample, Path(args.slice_dir) / sample)
                 if reason:
                     refused += 1

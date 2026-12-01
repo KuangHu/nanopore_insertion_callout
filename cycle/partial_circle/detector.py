@@ -22,7 +22,7 @@ import pysam
 
 from ..preprocess.aligner import one_read_per_zmw
 from ..processes import run_checked_pipe
-from ..utils import sort_temp
+from ..utils import MAPPING_TIME, sort_temp
 
 from .config import (
     DEFAULT_BREAKPOINT_TOLERANCE,
@@ -204,17 +204,21 @@ class PartialCircleDetector:
         return output_path, is_lengths
 
     def _map_reads(
-        self, fastq: Path, ref_fasta: Path, output_bam: Path,
+        self, fastq: Path, ref_fasta: Path, output_bam: Path, timeout: int | None = None,
     ) -> Optional[Path]:
         """Map reads to single-copy IS reference with minimap2.
 
         Uses name-sorted output (``samtools sort -n``) for efficient
         single-pass grouping of primary + supplementary segments by read.
-        Supplementary alignments are enabled by default in minimap2.
+        Supplementary alignments are enabled by default in minimap2. A mapping
+        still running after ``timeout`` seconds is stopped: no BAM, and the reason
+        goes into MAPPING_TIME beside it for the chunk's status table.
         """
         fastq = Path(fastq)
         output_bam = Path(output_bam)
         pending_bam = output_bam.with_name(f".{output_bam.stem}.pending.bam")
+        marker = output_bam.parent / MAPPING_TIME
+        marker.unlink(missing_ok=True)
 
         if output_bam.exists():
             logger.info(f"Name-sorted BAM exists: {output_bam}")
@@ -240,8 +244,12 @@ class PartialCircleDetector:
 
         logger.info(f"Mapping {fastq.name} -> {output_bam.name} (name-sorted)")
         try:
-            run_checked_pipe(mm2_cmd, sort_cmd)
+            run_checked_pipe(mm2_cmd, sort_cmd, timeout=timeout)
             pending_bam.replace(output_bam)
+        except subprocess.TimeoutExpired:
+            logger.warning(f"Partial-circle mapping of {fastq.name} stopped at its time limit of {timeout} s")
+            marker.write_text(f"mapping time: partial-circle mapping stopped at its limit of {timeout} s\n")
+            return None
         except Exception as exc:
             logger.error(f"Mapping pipeline failed: {exc}; {getattr(exc, 'stderr', '')}")
             return None
@@ -479,6 +487,7 @@ class PartialCircleDetector:
         sample_id: str,
         fastq_path: Path,
         platform: str = "",
+        map_timeout: int | None = None,
     ) -> Optional[Path]:
         """Run partial circle detection for one sample.
 
@@ -488,6 +497,7 @@ class PartialCircleDetector:
             sample_id: Sample accession (e.g. SRR123456).
             fastq_path: Path to the sample's FASTQ file.
             platform: The run's platform; PACBIO_SMRT runs are mapped with one read per ZMW.
+            map_timeout: Seconds allowed for mapping the reads (utils.mapping_time_limit).
 
         Returns:
             Path to the sample output directory, or ``None`` on failure.
@@ -537,7 +547,7 @@ class PartialCircleDetector:
                 reads = chosen
                 logger.info(f"{sample_id}: mapping the median-length subread of each ZMW, {n_out}/{n_in} reads")
         try:
-            bam = self._map_reads(reads, ref_fasta, bam_path)
+            bam = self._map_reads(reads, ref_fasta, bam_path, map_timeout)
         finally:
             if reads != fastq_path:
                 reads.unlink(missing_ok=True)

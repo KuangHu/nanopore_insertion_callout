@@ -92,6 +92,13 @@ def main():
         default="",
         help="Run platform from the metadata; PACBIO_SMRT runs are mapped with one read per ZMW",
     )
+    parser.add_argument(
+        "--map-timeout",
+        type=int,
+        default=None,
+        help="Seconds allowed for mapping the reads; a mapping stopped at the limit leaves no output "
+             "(default: no limit)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -130,6 +137,7 @@ def main():
         sample_id=args.sample_id,
         fastq_path=Path(args.fastq),
         platform=args.platform,
+        map_timeout=args.map_timeout,
     )
 
     log = logging.getLogger(__name__)

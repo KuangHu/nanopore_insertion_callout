@@ -10,19 +10,20 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cycle.provenance import write_provenance
-from cycle.utils import find_fastq
+from cycle.utils import find_fastq, mapping_time_limit
 
 logger = logging.getLogger(__name__)
 
 
 def run_batch(input_dir, fastq_dir, output_dir, sample_list=None, threads=8):
     input_dir, fastq_dir, output_dir = map(Path, (input_dir, fastq_dir, output_dir))
-    platforms = {}
+    platforms, bases = {}, {}
     if sample_list:
         with open(sample_list, newline="") as fh:
             rows = list(csv.DictReader(fh, delimiter="\t"))
         samples = [row["srr_accession"] for row in rows]
         platforms = {row["srr_accession"]: row.get("platform") or "" for row in rows}
+        bases = {row["srr_accession"]: row.get("total_bases") for row in rows}
     else:
         samples = [p.parent.name for p in sorted(input_dir.glob("*/*_is_records_guide.json"))]
     failures = []
@@ -43,6 +44,7 @@ def run_batch(input_dir, fastq_dir, output_dir, sample_list=None, threads=8):
                 "--fastq", str(fastq), "--sample-id", sid,
                 "--output-dir", str(output_dir), "--threads", str(threads),
                 "--platform", platforms.get(sid, ""),
+                "--map-timeout", str(mapping_time_limit(bases.get(sid), fastq)),
             ], check=True)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             logger.error("Partial circle failed for %s: %s", sid, exc)
