@@ -124,15 +124,16 @@ gate() {
     --align-dir "$OUT/alignments" --steps download
   steps "$TSV" "$SORT_MEM" "$PAR"
   gate
-  if [ $? -ne 0 ] && awk -F'\t' 'NR>1 && $2=="failed" && $5=="yes"' "$OUT/sample_status.tsv" | grep -q .; then
+  GATE=$?  # taken here: after the if below, $? would be the if's own status (0 when no retry ran)
+  if [ $GATE -ne 0 ] && awk -F'\t' 'NR>1 && $2=="failed" && $5=="yes"' "$OUT/sample_status.tsv" | grep -q .; then
     awk -F'\t' 'NR==FNR{if($2=="failed" && $5=="yes") retry[$1]=1; next} FNR==1 || retry[$1]' \
       "$OUT/sample_status.tsv" "$TSV" > "$OUT/memory_retry.tsv"
     echo "memory retry: $(($(wc -l < "$OUT/memory_retry.tsv") - 1)) samples"
     big=$(( ${SORT_MEM%G} * 4 ))G
     steps "$OUT/memory_retry.tsv" "$big" "$(( PAR > 1 ? PAR / 2 : 1 ))"
     gate
+    GATE=$?
   fi
-  GATE=$?
   python "$CODE/scripts/delete_sample_reads.py" --sample-list "$TSV" --slice-dir "$OUT/evidence_slices" \
     --fastq-dir "$OUT/sra_downloads" --align-dir "$OUT/alignments" --circle-dir "$OUT/circle_output" \
     --partial-dir "$OUT/partial_circle_output" --status "$OUT/sample_status.tsv" \
