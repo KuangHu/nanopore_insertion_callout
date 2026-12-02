@@ -2,7 +2,9 @@
 """Run-wide disk budget on scratch: chunks reserve their peak before downloading, and wait.
 
 Usage:
+    disk_budget.py estimate --samples TSV
     disk_budget.py reserve --ledger DIR --chunk NAME --bytes N --budget B [--kept-cap C] [--failed-dir D] [--poll 300]
+    disk_budget.py topup   --ledger DIR --chunk NAME --bytes N --budget B
     disk_budget.py release --ledger DIR --chunk NAME --kept-bytes K
     disk_budget.py report  --ledger DIR --budget B [--kept-cap C] [--failed-dir D] [--chunks-root R]
     disk_budget.py move    --ledger DIR --chunks-root R --dest LONG_TERM_DIR
@@ -18,8 +20,22 @@ download, and gives it back at its end, keeping a claim for what stays on scratc
 slices). Reserving per chunk, not per sample, keeps chunks from deadlocking: a chunk frees disk only
 when it ends, so chunks holding part of their downloads could wait on each other for ever.
 
+``estimate`` prints a chunk's peak from its sample table: CHUNK_FIXED plus, per run, its bases times
+BYTES_PER_BASE of its platform (a platform not listed takes the largest factor). The bases are the
+downloaded ones (fastq_bases of download_status.tsv) where known, else the metadata's (total_bases;
+none counts 0). The factors are the largest bytes per base measured at the peak of 306 chunks of stage 1
+and tier 1a (peak less reference cache, over metadata bases), plus 10%; the fixed part covers the
+reference cache (0.7 GB at most). Until v1.0.7 every run took 3.2 bytes per base and the fixed part
+was 5 GB: 147 of 302 chunks went over their reservation.
+
 ``reserve`` waits (checking every --poll seconds) and exits 2 when N alone exceeds --budget. A chunk
 that dies keeps its reservation, since its files are still on disk.
+
+``topup`` raises a chunk's reservation to N when N is larger (after the download, when the metadata
+understated the bases: three chunks of tier 1a, one with no bases in its metadata for most runs). It
+never waits, since the reads are on disk already and a chunk waiting with its reads could wait on
+another for ever; the reservations may then add up to more than --budget, and new chunks wait until
+they fit again. It never lowers a reservation.
 
 The ledger lock makes check-and-reserve atomic across chunks. It is a directory (mkdir is atomic)
 holding a folder named by its owner's token and a heartbeat file the owner rewrites every HEARTBEAT
@@ -65,6 +81,34 @@ HEARTBEAT = 15    # seconds between an owner's heartbeats
 SLOW_POLL = 60    # a waiter's poll that took longer than this saw a stalled filesystem
 RETRY = 10        # seconds between attempts of a filesystem operation that failed
 LOCK_POLL = 2     # seconds between a waiter's looks at the lock
+
+# Scratch bytes per base of input at a chunk's peak, by platform (largest measured + 10%; see estimate)
+BYTES_PER_BASE = {"ONT": 4.6, "PacBio_RS": 3.1, "PacBio_Sequel": 3.6, "PacBio_SequelII_Revio": 3.6}
+CHUNK_FIXED = 2_000_000_000  # reference genomes and indexes
+
+
+def platform_group(platform: str, instrument: str) -> str:
+    if platform == "OXFORD_NANOPORE":
+        return "ONT"
+    if instrument in ("PacBio RS", "PacBio RS II"):
+        return "PacBio_RS"
+    if instrument == "Sequel":
+        return "PacBio_Sequel"
+    if instrument.startswith(("Sequel II", "Revio")):
+        return "PacBio_SequelII_Revio"
+    return "other"
+
+
+def estimate(args) -> int:
+    need = CHUNK_FIXED
+    with open(args.samples) as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            bases = float(row.get("fastq_bases") or row.get("total_bases") or 0)
+            factor = BYTES_PER_BASE.get(platform_group(row.get("platform", ""), row.get("instrument", "")),
+                                        max(BYTES_PER_BASE.values()))
+            need += factor * bases
+    print(round(need))
+    return 0
 
 
 def retry(operation, *args):
@@ -213,6 +257,22 @@ def reserve(args) -> int:
         time.sleep(args.poll)
 
 
+def topup(args) -> int:
+    ledger = Path(args.ledger)
+    mine = ledger / "reserved" / args.chunk
+    with ledger_lock(ledger):
+        held = retry(lambda: int(mine.read_text() or 0) if mine.exists() else 0)
+        if args.bytes > held:
+            retry(mine.write_text, str(args.bytes))
+        reserved = total(ledger / "reserved")
+    if args.bytes > held:
+        print(f"{args.chunk}: reservation raised from {held / 1e9:.0f} to {args.bytes / 1e9:.0f} GB after the download "
+              f"(transient reserved {reserved / 1e9:.0f} of {args.budget / 1e9:.0f} GB)")
+    else:
+        print(f"{args.chunk}: reservation of {held / 1e9:.0f} GB covers the downloaded reads ({args.bytes / 1e9:.0f} GB)")
+    return 0
+
+
 def release(args) -> int:
     ledger = Path(args.ledger)
     retry(lambda: (ledger / "kept").mkdir(parents=True, exist_ok=True))
@@ -284,16 +344,19 @@ def move(args) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("reserve", "release", "report", "move"):
+    sub.add_parser("estimate").add_argument("--samples", required=True, help="sample table or download_status.tsv")
+    for name in ("reserve", "topup", "release", "report", "move"):
         p = sub.add_parser(name)
         p.add_argument("--ledger", required=True)
-        if name in ("reserve", "release"):
+        if name in ("reserve", "topup", "release"):
             p.add_argument("--chunk", required=True)
-        if name in ("reserve", "report"):
+        if name in ("reserve", "topup", "report"):
             p.add_argument("--budget", type=float, required=True, help="transient bytes")
+        if name in ("reserve", "report"):
             p.add_argument("--kept-cap", type=float, help="bytes kept on scratch by finished chunks and the failed folder")
             p.add_argument("--failed-dir")
-    sub.choices["reserve"].add_argument("--bytes", type=float, required=True)
+        if name in ("reserve", "topup"):
+            p.add_argument("--bytes", type=float, required=True)
     sub.choices["reserve"].add_argument("--poll", type=int, default=300)
     sub.choices["release"].add_argument("--kept-bytes", type=float, required=True)
     sub.choices["report"].add_argument("--chunks-root")
@@ -303,7 +366,8 @@ def main() -> None:
     for key in ("bytes", "budget", "kept_bytes", "kept_cap"):
         if getattr(args, key, None) is not None:
             setattr(args, key, int(getattr(args, key)))
-    sys.exit({"reserve": reserve, "release": release, "report": report, "move": move}[args.command](args))
+    sys.exit({"estimate": estimate, "reserve": reserve, "topup": topup, "release": release, "report": report,
+              "move": move}[args.command](args))
 
 
 if __name__ == "__main__":

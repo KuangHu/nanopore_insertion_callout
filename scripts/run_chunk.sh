@@ -8,8 +8,10 @@
 # (run-wide ledger folder and transient scratch budget in bytes, scripts/disk_budget.py), optionally
 # KEPT_CAP (bytes kept on scratch by finished chunks and the failed folder), and the pipeline's tools
 # on PATH.
-# Disk: the chunk reserves BYTES_PER_BASE (3.2) x its bases + CHUNK_FIXED_BYTES (5e9, references and
-# indexes) before its first download and waits while that does not fit. Temporary files (sort spills,
+# Disk: the chunk reserves its estimated peak (scripts/disk_budget.py estimate: bytes per base by
+# platform, plus 2 GB for references and indexes) before its first download and waits while that does
+# not fit; after the download the reservation is raised to the estimate from the downloaded bases when
+# that is larger (topup, which never waits). Temporary files (sort spills,
 # assembly and polishing) go to a per-chunk folder in the job's node-local temporary folder ($TMPDIR,
 # which Slurm puts on /local) when it has LOCAL_MIN_FREE_GB (100) free and the folder can be made,
 # else under the chunk; the folder is removed on exit, failure included. Every
@@ -114,14 +116,17 @@ gate() {
   trap 'exit 143' TERM INT
   git -C "$CODE" rev-parse HEAD > "$OUT/code_commit.txt" 2>/dev/null
   echo "temporary files in $CYCLE_TMP"
-  need=$(awk -F'\t' -v k="${BYTES_PER_BASE:-3.2}" -v f="${CHUNK_FIXED_BYTES:-5e9}" \
-    'NR==1{for(i=1;i<=NF;i++) if($i=="total_bases") c=i; next} {s+=$c} END{printf "%.0f", s*k+f}' "$TSV")
+  need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$TSV") || { echo "CHUNK_GATE_EXIT=3 (disk estimate)"; exit 3; }
   python "$CODE/scripts/disk_budget.py" reserve --ledger "$DISK_LEDGER" --chunk "$NAME" --bytes "$need" \
     --budget "$DISK_BUDGET" ${KEPT_CAP:+--kept-cap "$KEPT_CAP"} --failed-dir "$KEEP_FAILED_DIR" \
     || { echo "CHUNK_GATE_EXIT=3 (disk budget)"; exit 3; }
   sample_disk & SAMPLER=$!
   python "$CODE/scripts/run_pipeline.py" --metadata "$TSV" --fastq-dir "$OUT/sra_downloads" --ref-dir "$OUT/reference_genomes" \
     --align-dir "$OUT/alignments" --steps download
+  if [ -f "$OUT/sra_downloads/download_status.tsv" ]; then
+    need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$OUT/sra_downloads/download_status.tsv") &&
+      python "$CODE/scripts/disk_budget.py" topup --ledger "$DISK_LEDGER" --chunk "$NAME" --bytes "$need" --budget "$DISK_BUDGET"
+  fi
   steps "$TSV" "$SORT_MEM" "$PAR"
   gate
   GATE=$?  # taken here: after the if below, $? would be the if's own status (0 when no retry ran)
