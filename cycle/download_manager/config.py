@@ -55,6 +55,13 @@ FASTQ_TOOLS = {
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
 DEFAULT_EXTRACTION_THREADS = 8
+# A run's download (one kingfisher get) and, separately, its conversion (the .sra checked and its FASTQ
+# written) each stop at 3 h, or 30 min per Gb of the metadata's total_bases when that is more. A run
+# stopped there is failed as download_time or conversion_time, its partial files are removed and no
+# other method is tried; the chunk goes on. In the launch's first tranche fasterq-dump ran for over
+# 5 hours on a 4.5 Gb run, while 9-16 Gb runs took 2.6-4.4 h from download start to checked FASTQ.
+TRANSFER_TIME_FLOOR = 3 * 3600
+TRANSFER_TIME_PER_GB = 30 * 60
 
 # A run none of whose first LONG_READ_CHECK reads reaches MIN_LONG_READ bp holds short reads
 # (some runs labelled nanopore or PacBio are Illumina reads), and is not used
