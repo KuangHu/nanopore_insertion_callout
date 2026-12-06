@@ -18,6 +18,9 @@
 # DISK_SAMPLE_SEC (600) the chunk's use by category goes to disk_usage.tsv. At the end the reference
 # genomes and indexes are removed (resolve_status.tsv stays), and the reservation is given back,
 # keeping a claim for what stays on scratch.
+# DISK_RESERVE_SCALE (optional): the factor on the per-run part of both estimates (disk_budget.py estimate
+# --scale), for a chunk whose reads and genome BAMs a wrapper has put on node-local disk (symlinked
+# sra_downloads and alignments): the reservation then covers only what is on scratch. Unset: as before.
 # Sizes (defaults: a whole 56-core, 250 GB node; for four chunks on one node use
 # THREADS=14 SORT_MEM=1G PAR=2 PAR_THREADS=7 PAR20=5):
 #   THREADS      minimap2/samtools threads for index and alignment     (52)
@@ -116,7 +119,7 @@ gate() {
   trap 'exit 143' TERM INT
   git -C "$CODE" rev-parse HEAD > "$OUT/code_commit.txt" 2>/dev/null
   echo "temporary files in $CYCLE_TMP"
-  need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$TSV") || { echo "CHUNK_GATE_EXIT=3 (disk estimate)"; exit 3; }
+  need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$TSV" ${DISK_RESERVE_SCALE:+--scale "$DISK_RESERVE_SCALE"}) || { echo "CHUNK_GATE_EXIT=3 (disk estimate)"; exit 3; }
   python "$CODE/scripts/disk_budget.py" reserve --ledger "$DISK_LEDGER" --chunk "$NAME" --bytes "$need" \
     --budget "$DISK_BUDGET" ${KEPT_CAP:+--kept-cap "$KEPT_CAP"} --failed-dir "$KEEP_FAILED_DIR" \
     || { echo "CHUNK_GATE_EXIT=3 (disk budget)"; exit 3; }
@@ -124,7 +127,8 @@ gate() {
   python "$CODE/scripts/run_pipeline.py" --metadata "$TSV" --fastq-dir "$OUT/sra_downloads" --ref-dir "$OUT/reference_genomes" \
     --align-dir "$OUT/alignments" --steps download
   if [ -f "$OUT/sra_downloads/download_status.tsv" ]; then
-    need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$OUT/sra_downloads/download_status.tsv") &&
+    need=$(python "$CODE/scripts/disk_budget.py" estimate --samples "$OUT/sra_downloads/download_status.tsv" \
+      ${DISK_RESERVE_SCALE:+--scale "$DISK_RESERVE_SCALE"}) &&
       python "$CODE/scripts/disk_budget.py" topup --ledger "$DISK_LEDGER" --chunk "$NAME" --bytes "$need" --budget "$DISK_BUDGET"
   fi
   steps "$TSV" "$SORT_MEM" "$PAR"

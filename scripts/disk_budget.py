@@ -2,7 +2,7 @@
 """Run-wide disk budget on scratch: chunks reserve their peak before downloading, and wait.
 
 Usage:
-    disk_budget.py estimate --samples TSV
+    disk_budget.py estimate --samples TSV [--scale S]
     disk_budget.py reserve --ledger DIR --chunk NAME --bytes N --budget B [--kept-cap C] [--failed-dir D] [--poll 300]
     disk_budget.py topup   --ledger DIR --chunk NAME --bytes N --budget B
     disk_budget.py release --ledger DIR --chunk NAME --kept-bytes K
@@ -27,6 +27,11 @@ none counts 0). The factors are the largest bytes per base measured at the peak 
 and tier 1a (peak less reference cache, over metadata bases), plus 10%; the fixed part covers the
 reference cache (0.7 GB at most). Until v1.0.7 every run took 3.2 bytes per base and the fixed part
 was 5 GB: 147 of 302 chunks went over their reservation.
+
+``estimate --scale S`` multiplies the per-run part by S (the fixed part stays): the reservation of a chunk
+whose reads and genome BAMs are on node-local disk, so that only the reference cache, the circle and
+partial-circle BAMs, the slices and the outputs are on scratch. run_chunk.sh passes DISK_RESERVE_SCALE.
+Without --scale (S = 1) the estimate is the same, to the byte, as without the option.
 
 ``reserve`` waits (checking every --poll seconds) and exits 2 when N alone exceeds --budget. A chunk
 that dies keeps its reservation, since its files are still on disk.
@@ -100,13 +105,14 @@ def platform_group(platform: str, instrument: str) -> str:
 
 
 def estimate(args) -> int:
+    scale = getattr(args, "scale", 1.0)  # callers that import this module pass only samples
     need = CHUNK_FIXED
     with open(args.samples) as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
             bases = float(row.get("fastq_bases") or row.get("total_bases") or 0)
             factor = BYTES_PER_BASE.get(platform_group(row.get("platform", ""), row.get("instrument", "")),
                                         max(BYTES_PER_BASE.values()))
-            need += factor * bases
+            need += scale * factor * bases  # (1.0 * factor) * bases == factor * bases: unchanged without --scale
     print(round(need))
     return 0
 
@@ -345,6 +351,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("estimate").add_argument("--samples", required=True, help="sample table or download_status.tsv")
+    sub.choices["estimate"].add_argument("--scale", type=float, default=1.0,
+                                         help="factor on the per-run part (reads and BAMs on node-local disk)")
     for name in ("reserve", "topup", "release", "report", "move"):
         p = sub.add_parser(name)
         p.add_argument("--ledger", required=True)
