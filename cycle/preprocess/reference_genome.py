@@ -22,7 +22,11 @@ class ReferenceGenomeResolver:
     Resolution strategy (via ``datasets summary genome taxon``):
       1. Exact organism name with ``--reference``
       2. Genus-only (strip strain / sp. / subsp.)
-      3. Log warning + skip (or use manual override TSV)
+      3. When both fail and the metadata gives the sample's NCBI taxid (column ``tax_id``): the taxid, then
+         the genus in the taxid's lineage. Names fail when NCBI has renamed the species (bracketed genera such
+         as "[Ruminococcus] torques"), when the genus name is shared by two taxa ("Bacillus"), or when the
+         name is misspelt; the taxid of the run still points to the organism.
+      4. Log warning + skip (or use manual override TSV)
 
     Assembly preference: Complete Genome > Scaffold, RefSeq (GCF_) preferred.
     """
@@ -66,10 +70,15 @@ class ReferenceGenomeResolver:
             f"{len(organisms)} unique organisms from "
             f"{len(metadata)} samples"
         )
+        taxids: dict[str, int] = {}
+        if "tax_id" in metadata.columns:
+            known = metadata.dropna(subset=[organism_col, "tax_id"])
+            for org, t in zip(known[organism_col], known["tax_id"]):
+                taxids.setdefault(org, int(t))
 
         results: dict[str, dict] = {}
         for org in organisms:
-            info = self.resolve_one(org)
+            info = self.resolve_one(org, taxids.get(org))
             results[org] = info
             if info:
                 logger.info(f"  {org} → {info['accession']}")
@@ -80,13 +89,14 @@ class ReferenceGenomeResolver:
         logger.info(f"Resolved {ok}/{len(organisms)} organisms")
         return results
 
-    def resolve_one(self, organism: str) -> Optional[dict]:
+    def resolve_one(self, organism: str, taxid: Optional[int] = None) -> Optional[dict]:
         """Resolve a single organism to a downloaded reference genome.
 
         Returns:
             Dict with keys {accession, fasta, fai} or None.
         """
-        # Manual override, then tier 1: exact name + --reference, then tier 2: genus only
+        # Manual override, then tier 1: exact name + --reference, then tier 2: genus only, then tier 3: the
+        # sample's taxid and the genus in its lineage (only reached when the name and the genus both failed)
         if organism in self.overrides:
             accession = self.overrides[organism]
             logger.info(f"Using manual override for {organism}: {accession}")
@@ -96,6 +106,13 @@ class ReferenceGenomeResolver:
             if not accession and genus != organism:
                 logger.info(f"  Falling back to genus: {genus}")
                 accession = self._query_taxon(genus, reference=True)
+            if not accession and taxid:
+                logger.info(f"  Falling back to taxid: {taxid}")
+                accession = self._query_taxon(str(taxid), reference=True)
+                genus_id = None if accession else self._genus_taxid(taxid)
+                if genus_id and genus_id != taxid:
+                    logger.info(f"  Falling back to the taxid's genus: {genus_id}")
+                    accession = self._query_taxon(str(genus_id), reference=True)
         if not accession:
             logger.warning(f"No reference genome found for: {organism}")
             return None
@@ -126,6 +143,17 @@ class ReferenceGenomeResolver:
                                  capture_output=True, text=True, timeout=60)
             record = json.loads(ret.stdout.splitlines()[0])
             return int(record["assembly_stats"]["total_sequence_length"])
+        except (subprocess.TimeoutExpired, IndexError, KeyError, ValueError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _genus_taxid(taxid: int) -> Optional[int]:
+        """Taxid of the genus in a taxid's NCBI lineage, or None."""
+        try:
+            ret = subprocess.run(["datasets", "summary", "taxonomy", "taxon", str(taxid), "--as-json-lines"],
+                                 capture_output=True, text=True, timeout=60)
+            record = json.loads(ret.stdout.splitlines()[0])
+            return int(record["taxonomy"]["classification"]["genus"]["id"])
         except (subprocess.TimeoutExpired, IndexError, KeyError, ValueError, json.JSONDecodeError):
             return None
 
