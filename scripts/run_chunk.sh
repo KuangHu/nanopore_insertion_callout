@@ -94,7 +94,10 @@ sample_disk() {
 }
 
 steps() {  # <sample tsv> <sort memory> <parallel>: every step after the download
+  # config/reference_overrides.tsv: organisms whose reference is set by hand (Salmonella Enteritidis: its name query
+  # fails at NCBI and the genus fallback gave the Typhimurium genome)
   local tsv=$1 sm=$2 par=$3 d="--fastq-dir $OUT/sra_downloads --ref-dir $OUT/reference_genomes --align-dir $OUT/alignments"
+  d="$d --override-tsv $CODE/config/reference_overrides.tsv"
   python "$CODE/scripts/run_pipeline.py" --metadata "$tsv" $d --steps resolve index --threads "$THREADS" --sort-memory "$sm"
   python "$CODE/scripts/run_pipeline.py" --metadata "$tsv" $d --steps align --threads "$THREADS" --sort-memory "$sm"
   python "$CODE/scripts/run_pipeline.py" --metadata "$tsv" $d --sniffles-dir "$OUT/sniffles_output" --circle-dir "$OUT/circle_output" \
