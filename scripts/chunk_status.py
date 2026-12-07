@@ -14,7 +14,9 @@ its failed_samples.tsv count as failed there. A sample is
             needs no formatter, annotation or partial-circle output)
   excluded  a metagenome run, refused at download as short reads, or its reference was refused
             as too large (sra_downloads/ and alignments/excluded_samples.tsv)
-  failed    the first step without its output is named, with the reason. A circle or partial-circle
+  failed    the first step without its output is named, with the reason. A sample whose organism's
+            reference lookup kept getting an NCBI error (reference_genomes/lookup_failed.tsv) fails at
+            the reference step with that error as the reason. A circle or partial-circle
             mapping stopped at its time limit (cycle/utils.py mapping_time_limit) leaves MAPPING_TIME
             in the sample's step folder; its text, "mapping time: ...", is the reason
 
@@ -41,8 +43,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cycle.utils import MAPPING_TIME
 
-STEPS = ["download", "align", "sniffles", "circle", "format", "orf", "evidence", "guide", "partial", "slice"]
-STEP_DIRS = {"download": "sra_downloads", "align": "alignments", "sniffles": "sniffles_output",
+STEPS = ["download", "reference", "align", "sniffles", "circle", "format", "orf", "evidence", "guide", "partial", "slice"]
+STEP_DIRS = {"download": "sra_downloads", "reference": "reference_genomes", "align": "alignments", "sniffles": "sniffles_output",
              "circle": "circle_output", "format": "is_formatter_output", "partial": "partial_circle_output",
              "slice": "evidence_slices"}
 # a circle summary's support_read_ids can pass csv's default field limit (131,072 characters)
@@ -58,9 +60,11 @@ def rows(path: Path) -> list[dict]:
         return list(csv.DictReader(handle, delimiter="\t"))
 
 
-def sample_status(sid: str, chunk: Path, listed_failed: dict, steps: list[str] = STEPS) -> tuple[str, str, str]:
+def sample_status(sid: str, chunk: Path, listed_failed: dict, steps: list[str] = STEPS,
+                  lookup_error: str = "") -> tuple[str, str, str]:
     """(status, failed step, reason) of one sample: the first of ``steps``, in pipeline order, that
-    listed the sample as failed or left no output for it."""
+    listed the sample as failed or left no output for it. ``lookup_error``: the error of its organism's
+    reference lookup, if that kept failing."""
     for listed in (chunk / "sra_downloads" / "excluded_samples.tsv", chunk / "alignments" / "excluded_samples.tsv"):
         reason = {r["sample_id"]: r["reason"] for r in rows(listed)}.get(sid)
         if reason:
@@ -79,6 +83,7 @@ def sample_status(sid: str, chunk: Path, listed_failed: dict, steps: list[str] =
 
     checks = [
         ("download", lambda: sid in download and download[sid] != "ok", f"download_status {download.get(sid)}"),
+        ("reference", lambda: bool(lookup_error), f"reference lookup failed: {lookup_error}"),
         ("align", lambda: sid not in align or align[sid].get("status") != "ok"
          or not (chunk / "alignments" / f"{sid}.sorted.bam").exists(), "no BAM with status ok"),
         ("sniffles", lambda: not (chunk / "sniffles_output" / sid / f"{sid}.table.txt").exists(), "no insertion table"),
@@ -117,7 +122,10 @@ def main() -> None:
     args = parser.parse_args()
     steps = STEPS[STEPS.index(args.first_step):STEPS.index(args.last_step) + 1]
     chunk = Path(args.chunk_dir)
-    samples = [r["srr_accession"] for r in rows(Path(args.sample_list))]
+    sample_rows = rows(Path(args.sample_list))
+    samples = [r["srr_accession"] for r in sample_rows]
+    lookup_failed = {r["organism"]: r["reason"] for r in rows(chunk / "reference_genomes" / "lookup_failed.tsv")}
+    lookup_error = {r["srr_accession"]: lookup_failed.get(r.get("organism", ""), "") for r in sample_rows}
     listed_failed = {step: {r.get("sample_id") for r in rows(chunk / d / "failed_samples.tsv")} for step, d in STEP_DIRS.items()}
     listed_failed["slice"] = {r.get("sample_id") for r in rows(chunk / "evidence_slices" / "slice_failed.tsv")}
     log_lines = [line for path in args.log if Path(path).exists() for line in open(path, errors="replace")]
@@ -125,7 +133,7 @@ def main() -> None:
     rate = {r["sample_id"]: r.get("mapping_rate", "") for r in rows(chunk / "alignments" / "alignment_status.tsv")}
     table = []
     for sid in samples:
-        status, step, reason = sample_status(sid, chunk, listed_failed, steps)
+        status, step, reason = sample_status(sid, chunk, listed_failed, steps, lookup_error[sid])
         memory = status == "failed" and not reason.startswith("mapping time") \
             and any(sid in line and MEMORY.search(line) for line in log_lines)
         low = rate.get(sid) not in (None, "") and float(rate[sid]) < args.min_mapping_rate

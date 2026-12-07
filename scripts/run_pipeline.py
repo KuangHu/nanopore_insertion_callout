@@ -436,6 +436,10 @@ def main():
         pd.DataFrame([{"organism": o, "accession": a, "length": n} for o, (a, n) in resolver.refused.items()],
                      columns=["organism", "accession", "length"]).to_csv(
             Path(args.ref_dir) / "reference_refused.tsv", sep="\t", index=False)
+        # organisms whose lookup kept getting an error from NCBI: their samples fail at the reference step
+        pd.DataFrame([{"organism": o, "reason": r} for o, r in resolver.lookup_failed.items()],
+                     columns=["organism", "reason"]).to_csv(
+            Path(args.ref_dir) / "lookup_failed.tsv", sep="\t", index=False)
 
         # Save organism -> reference mapping for use by later steps in separate jobs
         status_path = Path(args.ref_dir) / "resolve_status.tsv"
@@ -446,6 +450,7 @@ def main():
                     "organism": org,
                     "accession": info["accession"],
                     "fasta": str(info["fasta"]),
+                    "resolved_by": resolver.resolved_by.get(org, ""),
                 })
         if rows:
             pd.DataFrame(rows).to_csv(status_path, sep="\t", index=False)
