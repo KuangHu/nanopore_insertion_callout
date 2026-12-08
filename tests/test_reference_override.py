@@ -44,15 +44,20 @@ class TestOverrideTable(unittest.TestCase):
                 info = r.resolve_one(organism)
         return info["accession"], queried
 
-    def test_the_table_holds_enteritidis_only(self):
+    def test_the_table_holds_enteritidis_and_lk5_only(self):
+        # spec change (user 2026-12-08): the strain LK5 gets the Enteritidis genome too. Its taxid has no genome and
+        # the species in its lineage (S. enterica) gives the Typhimurium genome GCF_000006945.2
         lines = TABLE.read_text().splitlines()
-        self.assertEqual(lines, ["organism\taccession", f"{ENTERITIDIS}\tGCF_000009505.1"])
+        self.assertEqual(lines, ["organism\taccession", f"{ENTERITIDIS}\tGCF_000009505.1",
+                                 f"{ENTERITIDIS} str. LK5\tGCF_000009505.1"])
 
     def test_enteritidis_takes_the_override_without_an_ncbi_query(self):
-        self.assertEqual(self.resolve(ENTERITIDIS), ("GCF_000009505.1", []))
+        for name in (ENTERITIDIS, f"{ENTERITIDIS} str. LK5"):  # LK5: spec change (user 2026-12-08)
+            self.assertEqual(self.resolve(name), ("GCF_000009505.1", []))
 
     def test_other_names_are_looked_up_as_before(self):
-        for name in (f"{ENTERITIDIS} str. LK5", "Salmonella enterica subsp. enterica serovar Typhimurium",
+        # LK5 left this list with the spec change of 2026-12-08; other Enteritidis strains resolve by their name
+        for name in (f"{ENTERITIDIS} str. CDC_2010K_0968", "Salmonella enterica subsp. enterica serovar Typhimurium",
                      "Salmonella enterica", "Escherichia coli"):
             self.assertEqual(self.resolve(name), ("GCF_QUERIED", [name]))
 
