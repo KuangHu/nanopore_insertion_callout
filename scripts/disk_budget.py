@@ -90,6 +90,9 @@ LOCK_POLL = 2     # seconds between a waiter's looks at the lock
 # Scratch bytes per base of input at a chunk's peak, by platform (largest measured + 10%; see estimate)
 BYTES_PER_BASE = {"ONT": 4.6, "PacBio_RS": 3.1, "PacBio_Sequel": 3.6, "PacBio_SequelII_Revio": 3.6}
 CHUNK_FIXED = 2_000_000_000  # reference genomes and indexes
+# A run downsampled at its download (sample table downsample_bases below its bases; v1.0.15): its .sra (or ENA FASTQ)
+# while it is streamed into the sampler, per base of the whole run, plus the usual factor on the target bases kept
+DOWNSAMPLE_FILE_BYTES_PER_BASE = 1.0
 
 
 def platform_group(platform: str, instrument: str) -> str:
@@ -112,6 +115,10 @@ def estimate(args) -> int:
             bases = float(row.get("fastq_bases") or row.get("total_bases") or 0)
             factor = BYTES_PER_BASE.get(platform_group(row.get("platform", ""), row.get("instrument", "")),
                                         max(BYTES_PER_BASE.values()))
+            target = float(row.get("downsample_bases") or 0)
+            if 0 < target < bases:  # after the download its fastq_bases are the subsample's: the usual estimate
+                need += scale * (DOWNSAMPLE_FILE_BYTES_PER_BASE * bases + factor * target)
+                continue
             need += scale * factor * bases  # (1.0 * factor) * bases == factor * bases: unchanged without --scale
     print(round(need))
     return 0

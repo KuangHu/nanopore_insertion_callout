@@ -20,6 +20,7 @@ Example (Sniffles2-based):
 """
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -201,6 +202,40 @@ def failed_downloads(fastq_dir: Path) -> set[str]:
         return set()
     status = pd.read_csv(status_path, sep="\t", dtype=str)
     return set(status.loc[status["download_status"] != "ok", "srr_accession"])
+
+
+# Downsampled runs (download_status.tsv downsample_* columns, v1.0.15): what provenance_download.json and every
+# record of such a run say about it
+DOWNSAMPLE_BASIS = "fraction = target bases / bases of the downloaded file (sra-stat for an .sra, counted for an ENA FASTQ)"
+DOWNSAMPLE_SAMPLING = "each read kept with probability fraction: random.Random(seed).random() < fraction, one draw per read in file order"
+DOWNSAMPLE_NOTE = "every read count and support count of this run's records is from the subsample"
+
+
+def flag_downsampled(fastq_dir: Path, formatter_dir: Path) -> None:
+    """Every record of a downsampled run (download_status.tsv) gets a ``downsampled`` field: the fraction kept, the
+    seed, reads and bases before and after, and that its counts are from the subsample. Records of other runs are
+    left as they are."""
+    status_path = fastq_dir / "download_status.tsv"
+    if not status_path.exists():
+        return
+    status = pd.read_csv(status_path, sep="\t", dtype=str).fillna("")
+    if "downsample_fraction" not in status:
+        return
+    for _, row in status[status["downsample_fraction"] != ""].iterrows():
+        sid = row["srr_accession"]
+        path = formatter_dir / sid / f"{sid}_is_records.json"
+        if not path.exists():
+            continue
+        flag = {"fraction": float(row["downsample_fraction"]), "seed": int(row["downsample_seed"]),
+                **{k: int(row[f"downsample_{k}"]) for k in ("reads_before", "bases_before", "reads_after", "bases_after")},
+                "basis": DOWNSAMPLE_BASIS, "sampling": DOWNSAMPLE_SAMPLING, "note": DOWNSAMPLE_NOTE}
+        records = json.loads(path.read_text())
+        for record in records:
+            record["downsampled"] = flag
+        pending = path.with_name(f".{path.name}.pending")
+        pending.write_text(json.dumps(records, indent=2))
+        pending.replace(path)
+        logger.info(f"{sid}: {len(records)} records flagged as downsampled (fraction {flag['fraction']:.6f})")
 
 
 def discover_resolve_status(ref_dir: Path) -> dict[str, dict]:
@@ -418,7 +453,10 @@ def main():
             row["srr_accession"]: {"download_status": row.get("download_status", ""), "download_method": row.get("download_method", ""),
                                    "download_methods": ",".join(downloader.method_order.get(row["srr_accession"], [])),
                                    "download_attempts": downloader.attempts.get(row["srr_accession"], []),
-                                   "fastq_written": row.get("fastq_written", ""), "fastq_tool": FASTQ_TOOLS.get(row.get("fastq_written", ""), "")}
+                                   "fastq_written": row.get("fastq_written", ""), "fastq_tool": FASTQ_TOOLS.get(row.get("fastq_written", ""), ""),
+                                   **({"downsample": {**downloader.downsampled[row["srr_accession"]], "basis": DOWNSAMPLE_BASIS,
+                                                      "sampling": DOWNSAMPLE_SAMPLING, "note": DOWNSAMPLE_NOTE}}
+                                      if row["srr_accession"] in downloader.downsampled else {})}
             for _, row in result_df.iterrows()}})
 
         ok = (result_df["download_status"] == "ok").sum()
@@ -762,6 +800,7 @@ def main():
             presets=presets,
         )
 
+        flag_downsampled(fastq_dir, Path(args.formatter_dir))
         ok = sum(1 for v in format_results.values() if v)
         logger.info(
             f"IS formatting: {ok}/{len(format_results)} samples processed"

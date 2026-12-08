@@ -1,12 +1,14 @@
 """Download SRA runs using kingfisher (multi-source with automatic fallback)."""
 
 import gzip
+import json
 import logging
 import os
 import re
 import signal
 import subprocess
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -19,6 +21,10 @@ from .config import (
     DEFAULT_OUTPUT_FORMAT,
     DEFAULT_DOWNLOAD_THREADS,
     DEFAULT_EXTRACTION_THREADS,
+    DOWNSAMPLE_SEED,
+    DOWNSAMPLE_STREAM,
+    DOWNSAMPLE_STREAM_FALLBACK,
+    DOWNSAMPLE_TIME_CAP,
     FASTQ_DUMP,
     KINGFISHER_METHODS,
     LONG_READ_CHECK,
@@ -31,6 +37,7 @@ from .config import (
 )
 
 logger = logging.getLogger(__name__)
+SAMPLER = Path(__file__).with_name("downsample.py")
 
 
 def transfer_time_limit(total_bases) -> int:
@@ -106,6 +113,10 @@ class SRADownloader:
         # per run: the method order it was given, and the methods tried, in order (provenance_download.json)
         self.method_order: dict[str, list[str]] = {}
         self.attempts: dict[str, list[str]] = {}
+        # runs to downsample: run -> (target bases, seed) from download_batch's table; per run downsampled: the
+        # target, the fraction kept, the seed, the bases of the downloaded file, and reads and bases before and after
+        self.downsample: dict[str, tuple[int, int]] = {}
+        self.downsampled: dict[str, dict] = {}
         # per run: FASTQ bases, the bases its .sra holds for the reads written, the ratio to the
         # metadata's total_bases, and how the FASTQ was written
         self.base_check: dict[str, dict] = {}
@@ -203,6 +214,32 @@ class SRADownloader:
             logger.warning(f"{srr}: the failed download's files moved to {failed.name}/")
         return None
 
+    def _sample(self, srr: str, source: str, fraction: float, seed: int, deadline: float) -> Optional[dict]:
+        """``source`` (a shell command writing the run's FASTQ to stdout, run in the download folder) through the
+        sampler (downsample.py) and pigz into ``<srr>.fastq.gz``, until ``deadline``. Returns the sampler's counts
+        (reads and bases before and after), or None when a command of the pipeline failed (nothing of it is left)."""
+        pending = self.output_dir / f".{srr}.fastq.gz.pending"
+        counts = self.output_dir / f".{srr}.downsample.json"
+        logger.info(f"{srr}: keeping each read with probability {fraction!r} (seed {seed}) from: {source}")
+        try:
+            result = _run(f"set -o pipefail; {source} | {sys.executable} -I {SAMPLER} --fraction {fraction!r} --seed {seed} "
+                          f"--counts {counts} | pigz -p {self.extraction_threads} > {pending}", deadline,
+                          shell=True, executable="/bin/bash", cwd=self.output_dir, capture_output=True, text=True)
+            if result.returncode == 0:
+                pending.replace(self.output_dir / f"{srr}.fastq.gz")
+                sampled = json.loads(counts.read_text())
+                logger.info(f"  {srr}: kept {sampled['reads_after']} of {sampled['reads_before']} reads, "
+                            f"{sampled['bases_after']} of {sampled['bases_before']} bases")
+                return sampled
+            logger.error(f"{srr}: sampling from {source.split()[0]} failed: {result.stderr.strip()[-500:]}")
+            return None
+        finally:
+            for partial in [pending, counts, *self.output_dir.glob("fasterq.tmp.*")]:
+                if partial.is_dir():
+                    shutil.rmtree(partial)
+                else:
+                    partial.unlink(missing_ok=True)
+
     def _extract(self, srr: str, limit: int) -> Optional[tuple[int, str]]:
         """Check the downloaded .sra and write its FASTQ, within ``limit`` seconds; the .sra is removed after.
 
@@ -227,7 +264,33 @@ class SRADownloader:
                 return None
             counts = {key: int(value) for key, value in re.findall(r'(\w+)="(\d+)"', run.group(0))}
             info = _run(["vdb-dump", "--info", str(sra)], deadline, capture_output=True, text=True)
-            if PACBIO_HDF5_SCHEMA in info.stdout:
+            hdf5 = PACBIO_HDF5_SCHEMA in info.stdout
+            file_bases = (counts["base_count_bio"] - counts.get("base_count_bio_bad", 0)
+                          - counts.get("base_count_bio_filtered", 0)) if hdf5 else counts["base_count_bio"]
+            target, seed = self.downsample.get(srr, (0, 0))
+            if target and target < file_bases:
+                # streamed into the sampler: the whole run's FASTQ is never written
+                fraction = target / file_bases
+                if hdf5:
+                    streams = [(SUBREAD_DUMP, "pacbio_subreads_sampled")]
+                else:
+                    streams = [(f"{DOWNSAMPLE_STREAM} --threads {self.extraction_threads}", "fasterq_dump_sampled"),
+                               (DOWNSAMPLE_STREAM_FALLBACK, "fastq_dump_sampled")]
+                for stream, written in streams:
+                    sampled = self._sample(srr, f"{stream} {sra}", fraction, seed, deadline)
+                    if sampled is not None:
+                        break
+                else:
+                    return None
+                if sampled["bases_before"] != file_bases:
+                    logger.error(f"{srr}: {sampled['bases_before']} bases written, the .sra holds {file_bases}")
+                    (self.output_dir / f"{srr}.fastq.gz").unlink(missing_ok=True)
+                    self.count_mismatch_runs.add(srr)
+                    return None
+                self.downsampled[srr] = {"target_bases": target, "fraction": fraction, "seed": seed, "file_bases": file_bases,
+                                         "file_bytes": sra.stat().st_size, **sampled}
+                return sampled["bases_after"], written
+            if hdf5:
                 pending = self.output_dir / f".{srr}.fastq.gz.pending"
                 dump = _run(
                     f"set -o pipefail; {SUBREAD_DUMP} {sra} | pigz -p {self.extraction_threads} > {pending}", deadline,
@@ -237,8 +300,7 @@ class SRADownloader:
                     pending.unlink(missing_ok=True)
                     return None
                 pending.replace(self.output_dir / f"{srr}.fastq.gz")
-                return (counts["base_count_bio"] - counts.get("base_count_bio_bad", 0)
-                        - counts.get("base_count_bio_filtered", 0), "pacbio_subreads")
+                return file_bases, "pacbio_subreads"
             extract = _run(
                 ["kingfisher", "extract", "--sra", str(sra), "-f", self.output_format,
                  "-t", str(self.extraction_threads), "--output-directory", str(self.output_dir)], deadline,
@@ -286,6 +348,9 @@ class SRADownloader:
         logger.info(f"Downloading {srr}: {' '.join(cmd)}")
 
         limit = transfer_time_limit(expected_bases)
+        if srr in self.downsample:
+            limit = min(limit, DOWNSAMPLE_TIME_CAP)
+        self.downsampled.pop(srr, None)  # an earlier method's sample
         try:
             ret = _run(cmd, time.monotonic() + limit, capture_output=True, text=True)
         except subprocess.TimeoutExpired:
@@ -330,8 +395,10 @@ class SRADownloader:
                     logger.error(f"Truncated or corrupt download for {srr}: {path.name}")
                     return None
                 reads, bases = reads + counts[0], bases + counts[1]
-            ratio = f"{bases / expected_bases:.4f}" if expected_bases else ""
-            self.base_check[srr] = {"fastq_bases": bases, "file_bases": file_bases if ncbi else "",
+            # a downsampled .sra: the whole file's bases, and the stream's to the metadata
+            whole = self.downsampled.get(srr, {"file_bases": file_bases, "bases_before": bases})
+            ratio = f"{whole['bases_before'] / expected_bases:.4f}" if expected_bases else ""
+            self.base_check[srr] = {"fastq_bases": bases, "file_bases": whole["file_bases"] if ncbi else "",
                                     "bases_to_metadata": ratio, "fastq_written": written}
             logger.info(f"  {srr}: {reads} reads, {bases} bases ({written}); file holds {file_bases}; "
                         f"to metadata total_bases {ratio or 'unknown'}")
@@ -347,20 +414,40 @@ class SRADownloader:
                 logger.error(f"{srr}: no read of {MIN_LONG_READ} bp or more in {short}: short reads, not used")
                 self.short_read_runs.add(srr)
                 return None
+            path = matches[0]
             mates = [self.output_dir / f"{srr}_{mate}.fastq.gz" for mate in (1, 2)]
             if all(mate in matches for mate in mates):
-                joined = self.output_dir / f"{srr}.fastq.gz"
+                path = self.output_dir / f"{srr}.fastq.gz"
                 pending = self.output_dir / f".{srr}.fastq.gz.pending"
                 with open(pending, "wb") as out:
                     for mate in mates:
                         with open(mate, "rb") as handle:
                             shutil.copyfileobj(handle, out)  # concatenated gzip members are one gzip file
-                pending.replace(joined)
+                pending.replace(path)
                 for mate in mates:
                     mate.unlink()
-                logger.info(f"  -> joined {[m.name for m in mates]} into {joined.name} as single-end reads")
-                return joined
-            return matches[0]
+                logger.info(f"  -> joined {[m.name for m in mates]} into {path.name} as single-end reads")
+            # An ENA FASTQ of a run to downsample, checked whole: sampled into <srr>.fastq.gz, the whole one removed
+            target, seed = self.downsample.get(srr, (0, 0))
+            if not ncbi and target and target < bases:
+                whole_bytes = path.stat().st_size
+                try:
+                    sampled = self._sample(srr, f"pigz -dc {path}", target / bases, seed, time.monotonic() + limit)
+                except subprocess.TimeoutExpired:
+                    logger.error(f"{srr}: sampling stopped at its time limit of {limit} s")
+                    self.time_limit_runs[srr] = "conversion_time"
+                    return None
+                if sampled is None or sampled["bases_before"] != bases:
+                    logger.error(f"{srr}: sampling the ENA FASTQ of {bases} bases failed")
+                    (self.output_dir / f"{srr}.fastq.gz").unlink(missing_ok=True)
+                    return None
+                if path != self.output_dir / f"{srr}.fastq.gz":
+                    path.unlink()
+                path = self.output_dir / f"{srr}.fastq.gz"
+                self.downsampled[srr] = {"target_bases": target, "fraction": target / bases, "seed": seed,
+                                         "file_bases": bases, "file_bytes": whole_bytes, **sampled}
+                self.base_check[srr].update(fastq_bases=sampled["bases_after"], fastq_written="ena_fastq_sampled")
+            return path
 
         logger.warning(f"No output files found for {srr}")
         return None
@@ -395,6 +482,13 @@ class SRADownloader:
         expected = dict(zip(accessions, df["total_bases"])) if "total_bases" in df else {}
         # a run's own method order (download_methods column, comma-separated); missing or empty: the downloader's
         orders = dict(zip(accessions, df["download_methods"])) if "download_methods" in df else {}
+        # runs to downsample: downsample_bases (target bases; missing or empty: none) and downsample_seed
+        if "downsample_bases" in df:
+            seeds = df["downsample_seed"] if "downsample_seed" in df else pd.Series(index=df.index, dtype=float)
+            for srr, target, seed in zip(accessions, df["downsample_bases"], seeds):
+                if pd.notna(target) and str(target).strip():
+                    self.downsample[srr] = (int(float(target)),
+                                            int(float(seed)) if pd.notna(seed) and str(seed).strip() else DOWNSAMPLE_SEED)
 
         for i in range(0, len(accessions), batch_size):
             batch = accessions[i : i + batch_size]
@@ -441,6 +535,9 @@ class SRADownloader:
         df["download_method"] = [self.method_used.get(a, "") for a in accessions]
         for column in ("fastq_written", "fastq_bases", "file_bases", "bases_to_metadata"):
             df[column] = [self.base_check.get(a, {}).get(column, "") for a in accessions]
+        if "downsample_bases" in df:  # empty for a run not downsampled (no target, or the run is below it)
+            for column in ("fraction", "seed", "reads_before", "bases_before", "reads_after", "bases_after"):
+                df[f"downsample_{column}"] = [self.downsampled.get(a, {}).get(column, "") for a in accessions]
 
         ok = sum(1 for s in statuses if s == "ok")
         logger.info(f"Download complete: {ok}/{len(df)} succeeded")

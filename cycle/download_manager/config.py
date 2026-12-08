@@ -55,6 +55,11 @@ FASTQ_TOOLS = {
     "fastq_dump": f"{FASTQ_DUMP}, then pigz (fasterq-dump failed)",
     "pacbio_subreads": f"{SUBREAD_DUMP} | pigz",
     "ena_fastq": "ENA FASTQ as downloaded",
+    # downsampled runs (DOWNSAMPLE_* below; downsample.py keeps each read with the run's fraction and seed)
+    "fasterq_dump_sampled": "fasterq-dump --split-spot --skip-technical --stdout --threads <n> | downsample.py | pigz",
+    "fastq_dump_sampled": "fastq-dump --split-spot --skip-technical -Z | downsample.py | pigz (fasterq-dump failed)",
+    "pacbio_subreads_sampled": f"{SUBREAD_DUMP} | downsample.py | pigz",
+    "ena_fastq_sampled": "ENA FASTQ as downloaded, checked whole, then pigz -dc | downsample.py | pigz",
 }
 DEFAULT_OUTPUT_FORMAT = "fastq.gz"
 DEFAULT_DOWNLOAD_THREADS = 8
@@ -66,6 +71,19 @@ DEFAULT_EXTRACTION_THREADS = 8
 # 5 hours on a 4.5 Gb run, while 9-16 Gb runs took 2.6-4.4 h from download start to checked FASTQ.
 TRANSFER_TIME_FLOOR = 3 * 3600
 TRANSFER_TIME_PER_GB = 30 * 60
+
+# Downsampling (user 2026-12-08: runs above 50 Gb are cut to 20 Gb before the pipeline). A run whose sample table
+# gives downsample_bases (and optionally downsample_seed) keeps each read with probability downsample_bases / the
+# bases of the downloaded file (downsample.py: one draw per read in file order, random.Random(seed)), when that is
+# below 1. An NCBI .sra is streamed into the sampler (DOWNSAMPLE_STREAM, DOWNSAMPLE_STREAM_FALLBACK when
+# fasterq-dump fails, the subread dump for PacBio RS files), so the whole run's FASTQ is never written; the stream's
+# bases must equal the file's, as for a whole FASTQ. An ENA FASTQ is checked whole, then sampled and removed.
+DOWNSAMPLE_SEED = 20261208
+DOWNSAMPLE_STREAM = "fasterq-dump --split-spot --skip-technical --stdout"
+DOWNSAMPLE_STREAM_FALLBACK = "fastq-dump --split-spot --skip-technical -Z"
+# Each of the download and the conversion of a downsampled run stops at 30 h at most (30 min per Gb would allow
+# 245 h for the largest, 491 Gb), so both fit in a 72-h job with time left for the pipeline on the 20 Gb kept.
+DOWNSAMPLE_TIME_CAP = 30 * 3600
 
 # A run none of whose first LONG_READ_CHECK reads reaches MIN_LONG_READ bp holds short reads
 # (some runs labelled nanopore or PacBio are Illumina reads), and is not used
