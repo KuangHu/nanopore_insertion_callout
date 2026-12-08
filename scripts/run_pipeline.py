@@ -412,9 +412,12 @@ def main():
         status_path = Path(args.fastq_dir) / "download_status.tsv"
         result_df.to_csv(status_path, sep="\t", index=False)
         logger.info(f"Download status saved to {status_path}")
-        # per run: how it was downloaded and which tool wrote its FASTQ
+        # per run: how it was downloaded (the method order it was given, the methods tried in order, the one
+        # that worked) and which tool wrote its FASTQ
         write_provenance([args.fastq_dir], "download", vars(args), {"runs": {
             row["srr_accession"]: {"download_status": row.get("download_status", ""), "download_method": row.get("download_method", ""),
+                                   "download_methods": ",".join(downloader.method_order.get(row["srr_accession"], [])),
+                                   "download_attempts": downloader.attempts.get(row["srr_accession"], []),
                                    "fastq_written": row.get("fastq_written", ""), "fastq_tool": FASTQ_TOOLS.get(row.get("fastq_written", ""), "")}
             for _, row in result_df.iterrows()}})
 

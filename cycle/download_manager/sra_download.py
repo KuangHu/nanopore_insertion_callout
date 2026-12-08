@@ -20,6 +20,7 @@ from .config import (
     DEFAULT_DOWNLOAD_THREADS,
     DEFAULT_EXTRACTION_THREADS,
     FASTQ_DUMP,
+    KINGFISHER_METHODS,
     LONG_READ_CHECK,
     MIN_LONG_READ,
     NCBI_METHODS,
@@ -102,6 +103,9 @@ class SRADownloader:
         # runs stopped at their time limit (transfer_time_limit): run -> download_time or conversion_time
         self.time_limit_runs: dict[str, str] = {}
         self.method_used: dict[str, str] = {}
+        # per run: the method order it was given, and the methods tried, in order (provenance_download.json)
+        self.method_order: dict[str, list[str]] = {}
+        self.attempts: dict[str, list[str]] = {}
         # per run: FASTQ bases, the bases its .sra holds for the reads written, the ratio to the
         # metadata's total_bases, and how the FASTQ was written
         self.base_check: dict[str, dict] = {}
@@ -149,8 +153,9 @@ class SRADownloader:
             return None
         return reads, bases
 
-    def download_one(self, srr: str, expected_bases: Optional[int] = None) -> Optional[Path]:
-        """Download a single SRR accession, trying each method in turn.
+    def download_one(self, srr: str, expected_bases: Optional[int] = None,
+                     methods: Optional[list[str]] = None) -> Optional[Path]:
+        """Download a single SRR accession, trying each method in turn (``methods``, else the downloader's).
 
         A method whose download fails or is cut short is followed by the next one (leftovers of
         the failed attempt are removed first). A short-read run, a FASTQ whose bases differ
@@ -160,7 +165,9 @@ class SRADownloader:
         reads; the chunk's cleanup keeps or deletes them with the run's other files; a run stopped at
         its time limit leaves nothing).
         """
-        for method in self.methods:
+        self.method_order[srr] = list(methods or self.methods)
+        self.attempts[srr] = []
+        for method in self.method_order[srr]:
             # a failed attempt's files (FASTQ, .sra, a prefetch folder, an earlier <srr>.failed) go
             # before the next method
             for leftover in [*self.output_dir.glob(f"{srr}[._]*"), self.output_dir / srr]:
@@ -168,6 +175,7 @@ class SRADownloader:
                     shutil.rmtree(leftover)
                 elif leftover.exists():
                     leftover.unlink()
+            self.attempts[srr].append(method)
             result = self._download_with(srr, [method], expected_bases)
             if result is not None:
                 self.method_used[srr] = method
@@ -385,6 +393,8 @@ class SRADownloader:
 
         accessions = list(df[accession_col])
         expected = dict(zip(accessions, df["total_bases"])) if "total_bases" in df else {}
+        # a run's own method order (download_methods column, comma-separated); missing or empty: the downloader's
+        orders = dict(zip(accessions, df["download_methods"])) if "download_methods" in df else {}
 
         for i in range(0, len(accessions), batch_size):
             batch = accessions[i : i + batch_size]
@@ -395,7 +405,17 @@ class SRADownloader:
 
             if batch_size == 1:
                 bases = expected.get(batch[0])
-                result = self.download_one(batch[0], int(bases) if pd.notna(bases) and bases else None)
+                order = orders.get(batch[0])
+                methods = [m.strip() for m in str(order).split(",") if m.strip()] if pd.notna(order) else []
+                unknown = [m for m in methods if m not in KINGFISHER_METHODS]
+                if unknown:
+                    logger.error(f"{batch[0]}: download_methods {order!r} has methods kingfisher does not know: {unknown}; "
+                                 f"not downloaded")
+                    self.method_order[batch[0]], self.attempts[batch[0]] = methods, []
+                    paths.append("")
+                    statuses.append("invalid_methods")
+                    continue
+                result = self.download_one(batch[0], int(bases) if pd.notna(bases) and bases else None, methods or None)
                 paths.append(str(result) if result else "")
                 statuses.append("ok" if result else "short_reads" if batch[0] in self.short_read_runs
                                 else "count_mismatch" if batch[0] in self.count_mismatch_runs

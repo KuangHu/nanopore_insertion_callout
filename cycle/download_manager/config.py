@@ -28,6 +28,10 @@ DEFAULT_DOWNLOAD_DIR = "data/sra_downloads"
 # refused or reset connections at 20 concurrent runs (pilot 2026-11-28, 0 of 99 complete) and has
 # no FASTQ for some ERR runs.
 DEFAULT_DOWNLOAD_METHODS = ["aws-http", "prefetch", "ena-ftp"]
+# Every method kingfisher get takes. A sample table may give a run its own order in a download_methods
+# column (comma-separated; the end-of-run retry starts with the method after the one that failed); a
+# name not listed here fails that run at the download as invalid_methods, before anything is fetched.
+KINGFISHER_METHODS = ("aws-http", "prefetch", "aws-cp", "gcp-cp", "ena-ascp", "ena-ftp")
 # Methods that download the run's .sra file from NCBI. The .sra is checked (vdb-validate) and its
 # FASTQ must hold exactly the bases sra-stat counts in that file for the reads written; the
 # metadata's total_bases is only compared (bases_to_metadata). A mismatch is final: another
